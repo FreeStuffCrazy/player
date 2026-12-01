@@ -13,3 +13,10 @@ export function sendMediaServerSlow(res) {
   res.set('Retry-After', String(RETRY_AFTER_SECONDS));
   return res.status(503).json({ code: MEDIA_SERVER_SLOW, error: 'The media server is taking a while to answer' });
 }
+
+// A media server that cannot be reached at all (down, wrong address, no route), as opposed to one that answered
+// with an error. The page sends the viewer back to sign in for this (public/unreachable-redirect.js).
+export const MEDIA_SERVER_UNREACHABLE = 'MEDIA_SERVER_UNREACHABLE';
+const CONNECT_FAILURES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+export const isUnreachable = err => isTimeout(err) || CONNECT_FAILURES.has(err?.code) || CONNECT_FAILURES.has(err?.cause?.code)
+  || (err instanceof TypeError && err.message === 'fetch failed');

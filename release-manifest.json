@@ -171,6 +171,7 @@
   "public/unreachable-redirect.js",
   "public/view-guard.js",
   "test/view-guard.test.js",
+  "test/media-server-unreachable.test.js",
   "public/browse-filter.js",
   "public/browse-memory.js",
   "public/browse-location.js",

@@ -11,6 +11,7 @@ import { applyTrustProxy } from './trust-proxy.js';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
+import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
 import { securityHeaders, sameOriginRequests, rateLimit, mediaProxyPath, safeError, accessLog } from './security.js';
@@ -28,6 +29,11 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const APP_ORIGIN = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : null;
 if (process.env.NODE_ENV === 'production' && (!APP_ORIGIN || !APP_ORIGIN.startsWith('https://'))) throw new Error('Production requires an HTTPS APP_ORIGIN');
+
+// The 502 for a failed media-server call; it says so when the server could not be reached at all.
+function sendUpstreamFailure(res, err) {
+  res.status(502).json({ error: safeError(err), ...(isUnreachable(err) ? { code: MEDIA_SERVER_UNREACHABLE } : {}) });
+}
 
 // Handle asynchronous errors on both streams so disconnects and upstream timeouts
 // do not terminate the process.
@@ -284,7 +290,7 @@ app.get('/api/auth/me', async (req, res) => {
   const stateScope = crypto.createHash('sha256').update(`${installId}:saved-state:${source.id}:${stateServer}:${stateAccount || ''}:${profile || ''}:${user.title || ''}`).digest('hex').slice(0, 32);
   res.json({ ...user, ...(server ? { server } : {}), source: { id: source.id, type: source.type, name: source.name }, profiles: typeof source.auth.listHomeUsersForSession === 'function',
     quota, playbackScope, stateScope, ...(shareableAccountId(accountKey) ? { accountId: shareableAccountId(accountKey) } : {}), accountStreamInUse: await watchTimeMeter.atStreamLimit(viewerFor(req), accountKey), adminAvailable: await admin.available(req) });
-  } catch (err) { res.status(502).json({ error: safeError(err) }); }
+  } catch (err) { sendUpstreamFailure(res, err); }
 });
 
 // Lets the client skip its "direct to the media server" playback attempt
@@ -578,7 +584,7 @@ const libraryRoute = (read) => async (req, res) => {
       const status = Number.isInteger(err.status) && err.status >= 500 && err.status < 600 ? err.status : 503;
       return res.status(status).json({ error, code: 'SERVER_UNAVAILABLE' });
     }
-    res.status(502).json({ error: safeError(err) });
+    sendUpstreamFailure(res, err);
   }
 };
 library.get('/libraries', libraryRoute(lib => lib.libraries()));
