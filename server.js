@@ -694,6 +694,13 @@ app.get('/vendor/hls.mjs', (_req, res) => {
   res.sendFile('node_modules/hls.js/dist/hls.mjs', { root: process.cwd() });
 });
 
+// Outside production the tab icon has its navy and yellow swapped, so a development
+// copy is easy to tell from the real one in the tab strip.
+if (process.env.NODE_ENV !== 'production') {
+  const swapped = readFileSync('public/favicon.svg', 'utf8').replace(/#10254a|#ffc233/gi, color => (color.toLowerCase() === '#10254a' ? '#ffc233' : '#10254a'));
+  app.get('/favicon.svg', (_req, res) => res.type('image/svg+xml').set('Cache-Control', 'no-cache').send(swapped));
+}
+
 // Use browse.html as the landing page.
 app.get('/', (_req, res) => res.redirect('/browse'));
 // Accept both extensionless page URLs and explicit .html paths.
