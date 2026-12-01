@@ -30,6 +30,8 @@ const ITERATOR_CLOSE_TIMEOUT_MS = 1500;
 // How long a finished track's audio waits for the next track to finish opening, before ending as usual.
 const PREPARE_WAIT_MS = 4000;
 
+// How often a page in the background clears out the video frames that have already been played.
+const BACKGROUND_VIDEO_TRIM_MS = 500;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -111,6 +113,29 @@ export class Player {
 
     this.renderFrame = this.renderFrame.bind(this);
     this.animationFrame = requestAnimationFrame(this.renderFrame);
+
+    // A page in the background gets no animation frames, so nothing takes frames off the video queue
+    // while the sound plays on. Left alone, every frame in it is stale by the time the viewer is back:
+    // the first frame found them all behind the clock, playback stopped to catch up, and the sound with it.
+    this.onVisibilityChange = () => {
+      clearInterval(this.backgroundTimer);
+      this.backgroundTimer = null;
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.backgroundTimer = setInterval(() => this.discardPlayedVideo(), BACKGROUND_VIDEO_TRIM_MS);
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
+    this.onVisibilityChange();
+  }
+
+  // Drop the frames the clock has passed without drawing them, so decoding keeps pace with the sound.
+  discardPlayedVideo() {
+    if (this.destroyed || this.seeking || !this.videoQueue.length || this.state !== 'playing') return;
+    const mediaTime = this.getVideoPresentationTime(this.clock.currentTime);
+    while (this.videoQueue.length && this.videoQueue[0].timestamp <= mediaTime + 0.001) {
+      this.videoQueue.shift().close();
+      this.videoDropCount += 1;
+    }
   }
 
   clearVideoQueue() {
@@ -122,6 +147,8 @@ export class Player {
     this.destroyed = true;
     ++this.generation;
     cancelAnimationFrame(this.animationFrame);
+    clearInterval(this.backgroundTimer);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.liveAbort?.abort();
     this.clearVideoQueue();
     this.discardNext();
