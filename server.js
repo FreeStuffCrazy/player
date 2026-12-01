@@ -181,7 +181,8 @@ app.use((req, res, next) => {
   const source = sessionSourceFor(req);
   // Someone still signed in who lands on the sign-in page (a bookmark, or a car's
   // browser reopening it after sleeping) goes on to where they were headed.
-  if (source && req.method === 'GET' && SIGN_IN_PAGES.has(req.path)) {
+  // (Not when the server could not be reached: sending them back there would only fail again.)
+  if (source && req.method === 'GET' && SIGN_IN_PAGES.has(req.path) && !req.query.unreachable) {
     return res.redirect(safeReturnPath(typeof req.query.return === 'string' ? req.query.return : null, 'http://player.invalid'));
   }
   if (source) return source.auth.requireAuth(req, res, next);
