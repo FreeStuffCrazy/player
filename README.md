@@ -14,6 +14,12 @@ New to media servers? [Getting started with Jellyfin](GETTING_STARTED_WITH_JELLY
 | --- | --- |
 | <img src="images/screenshots/music-artists.jpg" alt="The music library on the Artists tab, next to Albums, Tracks and Genres" width="400"> | <img src="images/screenshots/music-albums.jpg" alt="The music library on the Albums tab" width="400"> |
 
+| Playing a film (Big Buck Bunny, CC BY 3.0, Blender Foundation) | Playing music |
+| --- | --- |
+| <img src="images/screenshots/film-playing.jpg" alt="A film playing with its controls" width="400"> | <img src="images/screenshots/music-playing.jpg" alt="The music screen with the cover and the play queue" width="400"> |
+| **Music kept playing while you browse** | |
+| <img src="images/screenshots/music-minimized.jpg" alt="The music library with a minimized player bar along the bottom" width="400"> | |
+
 ## Try the hosted player before you self host
 
 Open **<https://player.freestuffcrazy.com>**, choose Plex, Jellyfin or Emby, and sign in. Nothing is installed in the car, and your media stays on your server. The hosted version comes from extra server capacity at [FreeStuffCrazy.com](https://freestuffcrazy.com) and is subject to change without notice. A Tesla's cellular connection can be slow; tethering to your phone has worked better for us ([FAQ](FAQ.md#video-is-slow-or-keeps-buffering-in-a-tesla)).
