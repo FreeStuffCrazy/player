@@ -582,6 +582,15 @@
     let recentLoadId = 0; // discards a stale in-flight fetch if the library is switched again before it resolves
 
     // Scroll rows between snap points and hide controls at either end.
+    // One resize listener serves every carousel. Rows that have left the page (a library's rows are rebuilt each
+    // time it is opened) drop out of the set here, so nothing keeps them alive.
+    const carouselRows = new Set();
+    window.addEventListener('resize', () => {
+      for (const row of carouselRows) {
+        if (row.isConnected) row.updateCarouselButtons();
+        else carouselRows.delete(row);
+      }
+    });
     function setupCarousel(rowEl) {
       const container = rowEl.closest('.carousel');
       const prevBtn = container.querySelector('.carouselBtn.prev');
@@ -594,8 +603,8 @@
         nextBtn.hidden = maxScroll <= 4 || rowEl.scrollLeft >= maxScroll - 4;
       }
       rowEl.addEventListener('scroll', updateButtons, { passive: true });
-      window.addEventListener('resize', updateButtons);
       rowEl.updateCarouselButtons = updateButtons; // called again after re-rendering the row's items
+      carouselRows.add(rowEl);
       updateButtons();
     }
     setupCarousel(continueRow);
