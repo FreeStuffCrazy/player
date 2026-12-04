@@ -149,6 +149,8 @@
     #letterBubble[hidden] { display: none; }
     #letterBar button:not(:disabled):active, #letterBar button.pending { background: #ffc233; color: #111; }
     body.hasLetterBar #grid { padding-right: 40px; }
+    /* The rows above the grid keep clear of the bar too, so a carousel's arrow and cards do not run under it. */
+    body.hasLetterBar #continueSection, body.hasLetterBar #recentSection, body.hasLetterBar #hubSections { padding-right: 40px; }
     /* A rule that sets display overrides the hidden attribute, so each of these says so: otherwise the
        Artists/Albums/Tracks switch and the filter box stayed on screen on an artist's or album's page. */
     /* Music that plays while you browse: the player (a page of its own) sits in a frame over everything when it
@@ -585,12 +587,20 @@
     // One resize listener serves every carousel. Rows that have left the page (a library's rows are rebuilt each
     // time it is opened) drop out of the set here, so nothing keeps them alive.
     const carouselRows = new Set();
-    window.addEventListener('resize', () => {
+    function refreshCarousels() {
       for (const row of carouselRows) {
         if (row.isConnected) row.updateCarouselButtons();
         else carouselRows.delete(row);
       }
-    });
+    }
+    window.addEventListener('resize', refreshCarousels);
+    // The letter bar takes 40px from the rows above the grid when it appears or goes, which can add or remove
+    // the need for an arrow on a row that has already been drawn.
+    function setLetterBarClass(show) {
+      if (document.body.classList.contains('hasLetterBar') === show) return;
+      document.body.classList.toggle('hasLetterBar', show);
+      refreshCarousels();
+    }
     function setupCarousel(rowEl) {
       const container = rowEl.closest('.carousel');
       const prevBtn = container.querySelector('.carouselBtn.prev');
@@ -1280,7 +1290,7 @@
       currentQueueLabel = '';
       similarEl.replaceChildren();
       letterBarEl.hidden = true;
-      document.body.classList.remove('hasLetterBar');
+      setLetterBarClass(false);
       pendingLetter = null;
       popularEl.hidden = true;
       popularListEl.replaceChildren();
@@ -1398,7 +1408,7 @@
       const lib = libraries.find((l) => l.id === currentLibraryId);
       const show = onLibraryPage && !activePluginTab && lib?.type !== 'playlists' && gridState.items.length >= LETTER_BAR_MIN_ITEMS;
       letterBarEl.hidden = !show;
-      document.body.classList.toggle('hasLetterBar', show);
+      setLetterBarClass(show);
       if (!show) return;
       placeLetterBar();
       letterPositions = letterIndex(gridState.items, currentView);
