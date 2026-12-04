@@ -65,3 +65,9 @@ test('carousels share one resize listener, so rebuilt rows are not kept alive', 
 test('with the letter bar showing, the rows above the grid keep clear of it like the grid does', () => {
   assert.match(html, /body\.hasLetterBar #continueSection, body\.hasLetterBar #recentSection, body\.hasLetterBar #hubSections \{ padding-right: 40px; \}/);
 });
+
+test('the carousels\' arrows are refreshed when the letter bar changes how wide their rows are', () => {
+  assert.match(html, /function setLetterBarClass\(show\) \{[\s\S]*?refreshCarousels\(\);/);
+  // The class is only ever changed through that function.
+  assert.equal((html.match(/classList\.(toggle|remove|add)\('hasLetterBar'/g) || []).length, 1);
+});
