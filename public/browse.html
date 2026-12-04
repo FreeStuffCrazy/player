@@ -149,6 +149,8 @@
     #letterBubble[hidden] { display: none; }
     #letterBar button:not(:disabled):active, #letterBar button.pending { background: #ffc233; color: #111; }
     body.hasLetterBar #grid { padding-right: 40px; }
+    /* The rows above the grid keep clear of the bar too, so a carousel's arrow and cards do not run under it. */
+    body.hasLetterBar #continueSection, body.hasLetterBar #recentSection, body.hasLetterBar #hubSections { padding-right: 40px; }
     /* A rule that sets display overrides the hidden attribute, so each of these says so: otherwise the
        Artists/Albums/Tracks switch and the filter box stayed on screen on an artist's or album's page. */
     /* Music that plays while you browse: the player (a page of its own) sits in a frame over everything when it

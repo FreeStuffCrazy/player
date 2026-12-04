@@ -61,3 +61,7 @@ test('carousels share one resize listener, so rebuilt rows are not kept alive', 
   assert.equal((setup.match(/addEventListener\('resize'/g) || []).length, 1, 'one resize listener for every carousel');
   assert.match(setup, /isConnected[\s\S]*carouselRows\.delete/);
 });
+
+test('with the letter bar showing, the rows above the grid keep clear of it like the grid does', () => {
+  assert.match(html, /body\.hasLetterBar #continueSection, body\.hasLetterBar #recentSection, body\.hasLetterBar #hubSections \{ padding-right: 40px; \}/);
+});
