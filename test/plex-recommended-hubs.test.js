@@ -55,3 +55,9 @@ test('the letter bar starts below the header and the tabs, not at a fixed height
   assert.match(html, /\.pageHeader'\), document\.querySelector\('\.toolbar'\)/);
   assert.match(html, /addEventListener\('scroll', placeLetterBar/);
 });
+
+test('carousels share one resize listener, so rebuilt rows are not kept alive', () => {
+  const setup = html.slice(html.indexOf('const carouselRows'), html.indexOf('setupCarousel(continueRow)'));
+  assert.equal((setup.match(/addEventListener\('resize'/g) || []).length, 1, 'one resize listener for every carousel');
+  assert.match(setup, /isConnected[\s\S]*carouselRows\.delete/);
+});
