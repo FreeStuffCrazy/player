@@ -1067,15 +1067,11 @@
 
     function openItem(item) {
       if (item.type === 'track') { playTrackWithSimilar(item); return; }
-      // Details screen is movies-only. Episodes always play directly (as before),
-      // and an in-progress movie skips straight back into resume playback.
-      if (item.type !== 'movie' || isResumable(item)) {
-        playItem(item);
-      } else {
-        const params = new URLSearchParams({ key: item.ratingKey });
-        writeBrowseView(params, { tab: currentLibraryId, view: currentView, show: currentShowKey, season: currentSeasonKey });
-        window.location.href = `/detail?${params}`;
-      }
+      // Everywhere but Continue Watching (which plays straight away), a film or an episode opens its
+      // details screen first; Play, or Resume for one in progress, is there.
+      const params = new URLSearchParams({ key: item.ratingKey });
+      writeBrowseView(params, { tab: currentLibraryId, view: currentView, show: currentShowKey, season: currentSeasonKey });
+      window.location.href = `/detail?${params}`;
     }
 
     // Dispatch cards by type; Recently Added may contain both seasons and episodes.
