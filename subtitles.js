@@ -1,4 +1,4 @@
-// Captions, shared by the Plex and Jellyfin sources.
+// Captions, shared by the Plex, Jellyfin and Emby sources.
 //
 // A track the server can hand over as text is `kind: 'text'`: the player draws it
 // itself and can turn it on or off at once. Anything else (image subtitles, or
@@ -48,6 +48,12 @@ const LANGUAGE_ALIASES = {
   per: 'fas', rum: 'ron', slo: 'slk', tib: 'bod', wel: 'cym', arm: 'hye', baq: 'eus', bur: 'mya', geo: 'kat', alb: 'sqi', mao: 'mri',
 };
 
+// A language code as one spelling ("fre" and "fra" are both "fra"), or null for anything that is not a code.
+export function normalizeLanguage(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(value)) return null;
+  return LANGUAGE_ALIASES[value.toLowerCase()] || value.toLowerCase();
+}
+
 const clean = (value, fallback = '') => (typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_LABEL) : fallback);
 
 // One track as the page sees it: nothing about where it is stored or how to fetch it.
@@ -55,7 +61,7 @@ export function describeTrack({ id, label, language, kind, forced = false, isDef
   return {
     id: String(id),
     label: clean(label, 'Subtitles') || 'Subtitles',
-    language: /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(language || '') ? (LANGUAGE_ALIASES[language.toLowerCase()] || language.toLowerCase()) : null,
+    language: normalizeLanguage(language),
     kind: kind === 'text' ? 'text' : 'burn',
     forced: !!forced,
     default: !!isDefault,

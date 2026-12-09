@@ -129,9 +129,12 @@ globalThis.fetch = async (value, options = {}) => {
     { Id: '8'.repeat(32), Name: 'Movie night', Type: 'Playlist', MediaType: 'Video', ChildCount: 5, ImageTags: {} },
     { Id: '6'.repeat(32), Name: 'Stray track', Type: 'Audio', MediaType: 'Audio', ImageTags: {} }] });
   if (p === '/Items' && url.searchParams.get('ParentId') === LIB) return json({ TotalRecordCount: 1, Items: [movie] });
+  if (p === `/MediaSegments/${MOVIE}`) return json({ TotalRecordCount: 1, Items: [{ Id: 'x', ItemId: MOVIE, Type: 'Intro', StartTicks: 120_000_000, EndTicks: 900_000_000 }] });
   if (p === `/Items/${MOVIE}`) return json({ ...movie, Overview: 'About it', Genres: ['Drama'],
-    MediaSources: [{ Id: MOVIE, MediaStreams: [{ Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 },
-      { Type: 'Audio', Index: 1, Language: 'eng' },
+    MediaSources: [{ Id: MOVIE, DefaultAudioStreamIndex: 1, MediaStreams: [{ Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 },
+      { Type: 'Audio', Index: 1, Language: 'eng', DisplayTitle: 'English - AC3 - 5.1', Codec: 'ac3', Channels: 6 },
+      { Type: 'Audio', Index: 5, Language: 'jpn', DisplayTitle: 'Japanese - AAC - Stereo', Codec: 'aac', Channels: 2 },
+      { Type: 'Audio', Index: 6, Language: 'eng', Title: 'Director\'s Commentary', DisplayTitle: 'English - Commentary - AAC', Codec: 'aac', Channels: 2 },
       { Type: 'Subtitle', Index: 2, Codec: 'subrip', Language: 'eng', DisplayTitle: 'English - SubRip', IsTextSubtitleStream: true, IsDefault: true },
       { Type: 'Subtitle', Index: 3, Codec: 'pgssub', Language: 'ger', DisplayTitle: 'German - PGSSUB', IsTextSubtitleStream: false },
       { Type: 'Subtitle', Index: 4, Codec: 'ass', DisplayTitle: 'Forced', IsTextSubtitleStream: true, IsForced: true }] }] });
@@ -277,6 +280,7 @@ test('browsing returns the same shapes the pages already use for Plex', async ()
   const details = (await request(`/api/library/item/${MOVIE}`, { cookie })).json;
   assert.equal(details.summary, 'About it');
   assert.equal(details.resolution, '3840x2160');
+  assert.deepEqual(details.intro, { startMs: 12_000, endMs: 90_000 }, 'Jellyfin lists an intro as a media segment');
   assert.match(details.backdrop, /Backdrop/);
   assert.equal((await request('/api/library/item/12345', { cookie })).status, 400, 'Plex-style IDs are not Jellyfin IDs');
 
@@ -512,6 +516,30 @@ test('a track plays as sound only, at 48 kHz unless the track\'s own rate is ask
   const own = await request(`/api/start?key=${TRACK}&playbackId=music-2&rate=source`, { cookie });
   assert.equal(own.status, 200, own.text);
   assert.equal(callsTo(`/audio/${TRACK_DASHED}/main.m3u8`).at(-1).url.searchParams.has('AudioSampleRate'), false);
+});
+
+test('a film lists its sound tracks, with the server\'s pick and commentary marked', async () => {
+  const cookie = await session();
+  const listed = await request(`/api/library/audio/${MOVIE}`, { cookie });
+  assert.equal(listed.status, 200, listed.text);
+  assert.equal(listed.json.defaultId, '1');
+  assert.deepEqual(listed.json.tracks.map(track => [track.id, track.language, track.extra, track.default]),
+    [['1', 'eng', false, true], ['5', 'jpn', false, false], ['6', 'eng', true, false]]);
+  assert.equal((await request(`/api/library/audio/${MOVIE}`)).status, 401);
+});
+
+test('a chosen sound track is asked of Jellyfin, and a track the item lacks is ignored', async () => {
+  const cookie = await session();
+  const started = await request(`/api/start?key=${MOVIE}&quality=low&playbackId=audio-pick&audio=5`, { cookie });
+  assert.equal(started.status, 200, started.text);
+  assert.equal(callsTo(`/Items/${MOVIE}/PlaybackInfo`).at(-1).url.searchParams.get('audioStreamIndex'), '5');
+  assert.equal(callsTo(`/videos/${DASHED}/master.m3u8`).at(-1).url.searchParams.get('AudioStreamIndex'), '5');
+  for (const [name, value] of [['audio-none', ''], ['audio-gone', '&audio=9'], ['audio-junk', '&audio=5%26x%3D1']]) {
+    const other = await request(`/api/start?key=${MOVIE}&quality=low&playbackId=${name}${value}`, { cookie });
+    assert.equal(other.status, 200, other.text);
+    assert.equal(callsTo(`/Items/${MOVIE}/PlaybackInfo`).at(-1).url.searchParams.get('audioStreamIndex'), null, name);
+    assert.equal(callsTo(`/videos/${DASHED}/master.m3u8`).at(-1).url.searchParams.get('AudioStreamIndex'), null, name);
+  }
 });
 
 test('signing out everywhere rejects this user’s other cookies', async () => {

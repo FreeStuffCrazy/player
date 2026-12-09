@@ -3,6 +3,7 @@
 
 import { plexDeviceHeaders } from './plex-connection.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TEXT_FORMATS, TRACK_ID } from './subtitles.js';
+import { AUDIO_ID, defaultAudioTrack, describeAudioTrack, orderAudioTracks } from './audio-tracks.js';
 import { parseLyrics } from './lyrics.js';
 
 const THUMBNAIL_PRESETS = {
@@ -216,10 +217,14 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
 
   // Full metadata for the details screen shown before a fresh (non-resume) play.
   async function itemDetails(id) {
-    const data = await plexApi(`/library/metadata/${encodeURIComponent(id)}`);
+    const data = await plexApi(`/library/metadata/${encodeURIComponent(id)}?includeMarkers=1`);
     const m = (data.MediaContainer.Metadata || [])[0];
     if (!m) throw new Error('Item not found');
     const media = m.Media?.[0];
+    // Where the intro is, if Plex has found it (offsets are milliseconds into the item).
+    const intro = (m.Marker || []).find(marker => marker.type === 'intro' && Number.isFinite(marker.startTimeOffset) && marker.endTimeOffset > marker.startTimeOffset);
+    // Where the credits start, if Plex has found them: the last such marker, which is the closing credits.
+    const credits = (m.Marker || []).filter(marker => marker.type === 'credits' && Number.isFinite(marker.startTimeOffset) && marker.startTimeOffset > 0).pop();
     return {
       ratingKey: m.ratingKey,
       type: m.type,
@@ -249,7 +254,23 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       ...(m.type === 'track' ? { artist: m.originalTitle || m.grandparentTitle || null, album: m.parentTitle || null } : {}),
       videoCodec: media?.videoCodec,
       resolution: media ? `${media.width}x${media.height}` : null,
+      ...(intro ? { intro: { startMs: intro.startTimeOffset, endMs: intro.endTimeOffset } } : {}),
+      ...(credits ? { credits: { startMs: credits.startTimeOffset } } : {}),
     };
+  }
+
+  // An item's sound tracks (the first part of the first version of it) and the one Plex has selected for the signed-in
+  // user, which is what playback starts on.
+  async function audioTracks(id) {
+    const data = await plexApi(`/library/metadata/${encodeURIComponent(id)}`);
+    const metadata = data.MediaContainer.Metadata?.[0];
+    if (!metadata || metadata.type === 'track') return { tracks: [], defaultId: null };
+    const streams = (metadata.Media?.[0]?.Part?.[0]?.Stream || []).filter(stream => stream.streamType === 2 && AUDIO_ID.test(String(stream.id)));
+    const tracks = orderAudioTracks(streams.map(stream => describeAudioTrack({
+      id: stream.id, label: stream.displayTitle || stream.extendedDisplayTitle, title: stream.title, language: stream.languageCode || stream.language,
+      codec: stream.codec, channels: stream.channels, isDefault: stream.selected || stream.default,
+    })));
+    return { tracks, defaultId: defaultAudioTrack(tracks, streams.find(stream => stream.selected)?.id) };
   }
 
   // An item's subtitle streams. One Plex can hand over as a text file (an external
@@ -577,7 +598,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   }
 
   return {
-    subtitleTracks, subtitleText, selectSubtitle, lyricTracks, lyricText, playlists, playlistItems, similarArtists, popularTracks, similarTracks,
+    subtitleTracks, subtitleText, selectSubtitle, audioTracks, lyricTracks, lyricText, playlists, playlistItems, similarArtists, popularTracks, similarTracks,
     libraries, libraryItems, showEpisodes, showSeasons, seasonEpisodes, itemDetails, hubContinueWatching, recentlyAdded, recommendedHubs, search, thumbnailUpstreamUrl,
     accounts, historyForAccount, continueWatchingForAccount,
   };

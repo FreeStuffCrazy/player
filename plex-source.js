@@ -15,6 +15,7 @@ import { createPlexAuth } from './plex-auth.js';
 import { plexDeviceHeaders } from './plex-connection.js';
 import { createOwnerLink } from './plex-owner-link.js';
 import { TRACK_ID } from './subtitles.js';
+import { askedAudioTrack } from './audio-tracks.js';
 import * as localProgress from './local-progress.js';
 import { adminConfigured, adminSpec, plexEmail } from './admin-auth.js';
 import { firstPluginWith } from './plugins.js';
@@ -33,10 +34,20 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
   const PRODUCT_NAME = config.plex.productName;
 
   // Content routes pass the profile token.
-  function plexHeaders(token) {
+  // With the request in hand, the device is named for what the viewer is on, so Plex's dashboard can
+  // tell a car from a browser.
+  function deviceNameFor(req) {
+    // The page says what it is on; failing that, the user agent (older Tesla software names itself there).
+    const told = req?.body?.device ?? req?.query?.device;
+    if (told === 'tesla') return 'Tesla';
+    if (told === 'browser') return 'Web Browser';
+    return /\bTesla(?:\/|\s)|\bQtCarBrowser\b/i.test(String(req?.headers?.['user-agent'] || '')) ? 'Tesla' : 'Web Browser';
+  }
+  function plexHeaders(token, req = null) {
     return {
       'X-Plex-Client-Identifier': CLIENT_ID,
       ...plexDeviceHeaders(PRODUCT_NAME),
+      ...(req ? { 'X-Plex-Device': deviceNameFor(req), 'X-Plex-Device-Name': deviceNameFor(req) } : {}),
       'X-Plex-Version': '1.0',
       'X-Plex-Platform': 'Chrome',
       'X-Plex-Token': token,
@@ -198,13 +209,15 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     return typeof value === 'string' && QUALITY_LEVELS.includes(value) ? value : 'high';
   }
 
-  function plexTranscodeParams(path, session, quality = 'high', subtitle = null) {
+  function plexTranscodeParams(path, session, quality = 'high', subtitle = null, audio = null) {
     quality = normalizeQuality(quality);
     const tier = qualityTiers(config.plex.videoBitrate)[quality];
     return new URLSearchParams({
       // A chosen subtitle track is drawn into the picture by the transcoder (see selectSubtitle). Without
       // one, a track chosen in another Plex app is left out.
       ...(subtitle ? { subtitles: 'burn', subtitleStreamID: subtitle } : { subtitles: 'none' }),
+      // A chosen sound track; with none chosen Plex uses the one it has selected for the signed-in user.
+      ...(audio ? { audioStreamID: audio } : {}),
       hasMDE: '1',
       path,
       mediaIndex: '0',
@@ -272,12 +285,16 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     const burn = kind === 'video' && subtitle
       && await lib.selectSubtitle(itemId, subtitle).catch(error => { console.warn('Plex subtitle selection failed:', error.message); return false; });
     timing.details = performance.now();
+    // The sound track the viewer chose (?audio=<stream ID>), if the item has it.
+    const audio = kind === 'video' && typeof req.query.audio === 'string'
+      ? askedAudioTrack((await lib.audioTracks(itemId).catch(() => ({ tracks: [] }))).tracks, req.query.audio)
+      : null;
     const params = kind === 'music'
       ? plexMusicParams(`/library/metadata/${itemId}`, sessionId, qualityTierFor(req.query.quality), { sourceRate: req.query.rate === 'source' })
-      : plexTranscodeParams(`/library/metadata/${itemId}`, sessionId, qualityTierFor(req.query.quality), burn ? subtitle : null);
+      : plexTranscodeParams(`/library/metadata/${itemId}`, sessionId, qualityTierFor(req.query.quality), burn ? subtitle : null, audio);
 
     const decisionRes = await fetch(`${plexUrl}/${kind}/:/transcode/universal/decision?${params}`, {
-      headers: { ...plexHeaders(token), Accept: 'application/json' },
+      headers: { ...plexHeaders(token, req), Accept: 'application/json' },
       signal: AbortSignal.timeout(15000), redirect: 'error',
     });
     if (!decisionRes.ok) {
@@ -293,7 +310,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     const active = { source: id, sessionId, token, plexUrl, kind };
     state.active = active;
     const upstreamUrl = `${plexUrl}/${kind}/:/transcode/universal/start.m3u8?${params}`;
-    const plexRes = await fetch(upstreamUrl, { headers: plexHeaders(token), signal: AbortSignal.timeout(15000), redirect: 'error' });
+    const plexRes = await fetch(upstreamUrl, { headers: plexHeaders(token, req), signal: AbortSignal.timeout(15000), redirect: 'error' });
     if (!plexRes.ok) {
       await plexRes.body?.cancel();
       console.error('Plex start.m3u8 failed', plexRes.status);
@@ -389,8 +406,28 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     await fetch(`${urlForRequest(req)}/:/${action}?${params}`, { headers: plexHeaders(tokenForRequest(req)), signal: AbortSignal.timeout(5000), redirect: 'error' });
   }
 
+  // Tells Plex this viewer is playing, so the stream shows under Now Playing on its dashboard.
+  // Best effort: the saved position (/:/progress, below) never depends on it.
+  async function reportTimeline(req, { itemId, timeMs, state, durationMs }) {
+    try {
+      const params = new URLSearchParams({
+        ratingKey: itemId,
+        key: `/library/metadata/${itemId}`,
+        identifier: 'com.plexapp.plugins.library',
+        state: ['stopped', 'paused'].includes(state) ? state : 'playing',
+        time: String(Math.floor(timeMs)),
+        ...(Number.isFinite(durationMs) && durationMs > 0 ? { duration: String(Math.floor(durationMs)) } : {}),
+      });
+      const res = await fetch(`${urlForRequest(req)}/:/timeline?${params}`, { headers: plexHeaders(tokenForRequest(req), req), signal: AbortSignal.timeout(5000), redirect: 'error' });
+      await res.body?.cancel();
+    } catch { /* the dashboard entry is a nicety */ }
+  }
+
   async function reportProgress(req, { itemId, timeMs, state, durationMs }) {
     const finished = localProgress.isFinished(Math.floor(timeMs), Number.isFinite(durationMs) ? Math.floor(durationMs) : 0, serverIdForRequest(req));
+    // The state is the page's own. Past the watched point the item is marked watched below, but the stream is still
+    // playing: a "stopped" here makes Plex end the transcode while the viewer is watching the credits.
+    await reportTimeline(req, { itemId, timeMs, state, durationMs });
     if (finished) {
       await scrobbleToPlex(req, itemId, 'scrobble');
       const accountId = await accountIdForRequest(req);
@@ -726,6 +763,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
         itemDetails: itemId => lib.itemDetails(itemId),
         subtitleTracks: itemId => lib.subtitleTracks(itemId),
         subtitleText: (itemId, trackId) => lib.subtitleText(itemId, trackId),
+        audioTracks: itemId => lib.audioTracks(itemId),
         playlists: () => lib.playlists(),
         playlistItems: playlistId => lib.playlistItems(playlistId),
         similarArtists: artistId => lib.similarArtists(artistId),

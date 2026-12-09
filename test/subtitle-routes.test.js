@@ -13,7 +13,7 @@ const temporary = mkdtempSync(path.join(tmpdir(), 'tesladash-subtitles-test-'));
 Object.assign(process.env, {
   DATA_DIR: temporary, NODE_ENV: 'development', SESSION_SECRET: 'test-only-secret-with-at-least-32-characters',
   PLEX_URL: 'https://plex.example', PLEX_CLIENT_ID: 'test-client', PLEX_EMAIL: 'owner@example.test',
-  APP_ORIGIN: 'https://dash.example', TRUST_PROXY: '', FREESTUFFCRAZY_PLUGINS_DIR: '', FREESTUFFCRAZY_PLUGIN_MODULES: '', EMBY_URL: '', JELLYFIN_URL: '', FREESTUFFCRAZY_ADMIN: '',
+  SUBTITLE_WAIT_MS: '80', APP_ORIGIN: 'https://dash.example', TRUST_PROXY: '', FREESTUFFCRAZY_PLUGINS_DIR: '', FREESTUFFCRAZY_PLUGIN_MODULES: '', EMBY_URL: '', JELLYFIN_URL: '', FREESTUFFCRAZY_ADMIN: '',
 });
 
 const SRT = '1\r\n00:00:01,500 --> 00:00:03,000\r\nHello <i>there</i>\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,250\r\nSecond line\r\nwraps\r\n';
@@ -23,8 +23,12 @@ const streams = [
   { id: 15, streamType: 3, codec: 'srt', languageCode: 'eng', displayTitle: 'English', extendedDisplayTitle: ' (English SRT)', selected: true },
   { id: 13, streamType: 3, codec: 'pgs', languageCode: 'fre', displayTitle: 'French (PGS)', forced: true },
   { id: 14, streamType: 3, codec: 'ass', format: 'ass', key: '/library/streams/14', languageCode: 'ger', displayTitle: 'German (ASS External)' },
-  { id: 20, streamType: 2, codec: 'aac', languageCode: 'eng' },
+  { id: 16, streamType: 3, codec: 'srt', format: 'srt', key: '/library/streams/16', languageCode: 'ita', displayTitle: 'Italian (SRT External)' },
+  { id: 20, streamType: 2, codec: 'aac', languageCode: 'eng', displayTitle: 'English (AAC Stereo)', channels: 2, selected: true },
+  { id: 21, streamType: 2, codec: 'ac3', languageCode: 'jpn', displayTitle: 'Japanese (AC3 5.1)', channels: 6 },
+  { id: 22, streamType: 2, codec: 'aac', languageCode: 'eng', title: 'Director Commentary', displayTitle: 'English (AAC Stereo)', channels: 2 },
 ];
+let slowSubtitleAsks = 0;
 const originalFetch = globalThis.fetch;
 const calls = [];
 let pinSequence = 800;
@@ -44,6 +48,8 @@ globalThis.fetch = async (value, options = {}) => {
   if (p === '/library/metadata/7') return json({ MediaContainer: { Metadata: [{ ratingKey: '7', type: 'movie', title: 'Subtitled', duration: 100000, Media: [{ Part: [{ id: 70, Stream: streams }] }] }] } });
   if (p === '/library/metadata/8') return json({ MediaContainer: { Metadata: [{ ratingKey: '8', type: 'movie', title: 'Silent', duration: 100000, Media: [{ Part: [{ Stream: [] }] }] }] } });
   if (p === '/library/streams/11') return new Response(SRT, { headers: { 'Content-Type': 'application/x-subrip' } });
+  // The first ask for this one is slow, as an extraction of a large file is.
+  if (p === '/library/streams/16') { if (slowSubtitleAsks++ === 0) await new Promise(resolve => setTimeout(resolve, 400)); return new Response(SRT, { headers: { 'Content-Type': 'application/x-subrip' } }); }
   if (p === '/library/streams/14') return new Response('[Script Info]', { headers: { 'Content-Type': 'text/plain' } });
   if (p === '/library/parts/70' && options.method === 'PUT') return new Response('', { status: plexRefusesSelection ? 500 : 200 });
   if (p === '/video/:/transcode/universal/decision') return json({ MediaContainer: {} });
@@ -99,7 +105,7 @@ test('an item lists its subtitle tracks: a file Plex hands over is text, the res
   const listed = await request('/api/library/subtitles/7', { cookie });
   assert.equal(listed.status, 200, listed.text);
   const byId = Object.fromEntries(listed.json.tracks.map(track => [track.id, track]));
-  assert.deepEqual(Object.keys(byId).sort(), ['11', '12', '13', '14', '15'], 'only subtitle streams, never the audio one');
+  assert.deepEqual(Object.keys(byId).sort(), ['11', '12', '13', '14', '15', '16'], 'only subtitle streams, never the audio ones');
   assert.equal(byId[11].kind, 'text');
   assert.equal(byId[11].language, 'eng');
   assert.equal(byId[12].kind, 'burn', 'a subtitle inside the video file cannot be fetched as text');
@@ -179,4 +185,36 @@ test('when Plex refuses the selection, the track selected before is not burned i
   } finally {
     plexRefusesSelection = false;
   }
+});
+
+test('a text subtitle that is slow to prepare answers "try again", and the next ask gets it', async () => {
+  const cookie = await signIn();
+  const first = await request('/api/library/subtitle/7/16', { cookie });
+  assert.equal(first.status, 503, first.text);
+  assert.equal(first.headers['retry-after'], '5');
+  assert.equal(first.headers['cache-control'], 'no-store');
+  await new Promise(resolve => setTimeout(resolve, 450));
+  const again = await request('/api/library/subtitle/7/16', { cookie });
+  assert.equal(again.status, 200, again.text);
+  assert.match(again.text, /00:00:01\.500 --> 00:00:03\.000/);
+  assert.equal(slowSubtitleAsks, 1, 'the second ask found the finished job, it did not start another');
+});
+
+test('a film lists its sound tracks and starts on the one chosen, if it has it', async () => {
+  const cookie = await signIn();
+  const listed = await request('/api/library/audio/7', { cookie });
+  assert.equal(listed.status, 200, listed.text);
+  assert.equal(JSON.parse(listed.text).defaultId, '20');
+  assert.deepEqual(JSON.parse(listed.text).tracks.map(track => [track.id, track.language, track.extra, track.default]),
+    [['20', 'eng', false, true], ['21', 'jpn', false, false], ['22', 'eng', true, false]]);
+  assert.deepEqual(JSON.parse((await request('/api/library/audio/8', { cookie })).text).tracks, []);
+  const decisionFor = async (playbackId, extra = '') => {
+    const started = await request(`/api/start?key=7&quality=low&playbackId=${playbackId}${extra}`, { cookie });
+    assert.equal(started.status, 200, started.text);
+    return calls.filter(call => call.url.pathname === '/video/:/transcode/universal/decision').at(-1).url.searchParams;
+  };
+  assert.equal((await decisionFor('au-1', '&audio=21')).get('audioStreamID'), '21');
+  assert.equal((await decisionFor('au-2')).get('audioStreamID'), null, 'with none chosen Plex uses its own');
+  assert.equal((await decisionFor('au-3', '&audio=999')).get('audioStreamID'), null, 'not one of the item\'s tracks');
+  assert.equal((await decisionFor('au-4', '&audio=21%26path%3D%2Fx')).get('audioStreamID'), null);
 });

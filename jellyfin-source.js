@@ -9,6 +9,7 @@ import { parseCookies, safeError, readBodyText } from './security.js';
 import { createCookieSealer, packSession, unpackSession, SESSION_COOKIE_NAME } from './session-cookie.js';
 import { adminSpec, adminConfigured } from './admin-auth.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TRACK_ID } from './subtitles.js';
+import { askedAudioTrack, audioTracksOfSource } from './audio-tracks.js';
 import { isTimeout, sendMediaServerSlow } from './media-server-wait.js';
 
 const LOGIN_COOKIE_NAME = 'freeStuffCrazyPlayerJellyfinLogin';
@@ -794,6 +795,14 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         const video = item.MediaSources?.[0]?.MediaStreams?.find(stream => stream.Type === 'Video');
         const type = typeOf(item);
         const track = type === 'track';
+        // Where the intro is, if the server has segments for it (Jellyfin 10.10 and later, from a plugin such as Intro Skipper
+        // or from chapter names); an older server or one with none has no intro to skip.
+        const segments = type === 'episode' || type === 'movie'
+          ? await api(`/MediaSegments/${encodeURIComponent(itemId)}?includeSegmentTypes=Intro&includeSegmentTypes=Outro`, { credential }).catch(() => null)
+          : null;
+        const intro = (segments?.Items || []).find(segment => segment.Type === 'Intro' && segment.EndTicks > segment.StartTicks);
+        // The outro segment is where the credits start.
+        const outro = (segments?.Items || []).find(segment => segment.Type === 'Outro' && segment.StartTicks > 0);
         return {
           ratingKey: item.Id,
           type,
@@ -820,6 +829,8 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
           ...(track ? { artist: artistName(item), album: item.Album || null } : {}),
           videoCodec: video?.Codec,
           resolution: video ? `${video.Width}x${video.Height}` : null,
+          ...(intro ? { intro: { startMs: ms(intro.StartTicks), endMs: ms(intro.EndTicks) } } : {}),
+          ...(outro ? { credits: { startMs: ms(outro.StartTicks) } } : {}),
         };
       },
       // An artist's most played tracks.
@@ -883,14 +894,20 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
           isDefault: stream.IsDefault,
         })));
       },
-      // One of those text tracks as WebVTT, converted by Jellyfin.
+      // One of those text tracks as WebVTT, converted by Jellyfin. The first time, for a large file, that can take minutes;
+      // the route runs this as a job that outlasts the request (subtitle-loads.js), so it is waited for here.
       async subtitleText(itemId, trackId) {
         const { streams, sourceId } = await subtitleStreams(credential, itemId);
         const stream = streams.find(candidate => String(candidate.Index) === String(trackId));
         if (!stream?.IsTextSubtitleStream || !ID.test(sourceId)) return null;
-        const response = await request(`/Videos/${itemId}/${sourceId}/Subtitles/${Number(stream.Index)}/0/Stream.vtt`, { credential, timeoutMs: 15000 });
+        const response = await request(`/Videos/${itemId}/${sourceId}/Subtitles/${Number(stream.Index)}/0/Stream.vtt`, { credential, timeoutMs: 180_000 });
         if (!response.ok) { await response.body?.cancel(); throw new Error(`Jellyfin subtitle ${response.status}`); }
         return toWebVtt(await readSubtitleText(response));
+      },
+      // The item's sound tracks and the one playback starts on.
+      async audioTracks(itemId) {
+        const item = await api(`/Items/${itemId}?${userQuery(credential)}`, { credential });
+        return typeOf(item) === 'track' ? { tracks: [], defaultId: null } : audioTracksOfSource(item?.MediaSources?.[0]);
       },
       async search(query) {
         const data = await items({ searchTerm: query, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo,Episode', Limit: '30', Fields: ITEM_FIELDS });
@@ -1032,7 +1049,10 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     const capKbps = server.maxBitrateKbps;
     // A track is played as music: sound only, at its own rate.
     // (If the server will not say, it is a video, as before.)
-    const music = typeOf(await api(`/Items/${itemId}?${userQuery(credential)}`, { credential }).catch(() => null) || {}) === 'track';
+    const details = await api(`/Items/${itemId}?${userQuery(credential)}`, { credential }).catch(() => null);
+    const music = typeOf(details || {}) === 'track';
+    // The sound track the viewer chose (?audio=<stream index>), if the item has it; otherwise the server's own pick.
+    const audio = music ? null : askedAudioTrack(audioTracksOfSource(details?.MediaSources?.[0]).tracks, req.query.audio);
     const asked = QUALITY_LEVELS.includes(req.query.quality) ? req.query.quality : 'high';
     const quality = capKbps && asked === 'ultra' ? 'high' : normalizeQuality(asked);
     const tier = { ...qualityTiers(config.plex.videoBitrate)[quality] };
@@ -1045,6 +1065,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       maxStreamingBitrate: String(music ? musicBitrate : videoBitrate + AUDIO_BITRATE), enableDirectPlay: 'false', enableDirectStream: 'false',
       enableTranscoding: 'true', autoOpenLiveStream: 'false', mediaSourceId: itemId, startTimeTicks: '0',
       ...(subtitle ? { subtitleStreamIndex: subtitle } : {}),
+      ...(audio ? { audioStreamIndex: audio } : {}),
     });
     const info = await api(`/Items/${itemId}/PlaybackInfo?${params}`, {
       credential, method: 'POST', timeoutMs: 15000,
@@ -1075,6 +1096,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       master.searchParams.set('VideoBitrate', String(videoBitrate));
       master.searchParams.set('AudioBitrate', String(AUDIO_BITRATE));
     }
+    if (audio) master.searchParams.set('AudioStreamIndex', audio);
     // Subtitles are only drawn into the picture when the viewer chose a track that
     // can't be shown as text, because that costs transcoding.
     if (music) {

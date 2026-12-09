@@ -257,7 +257,7 @@ test('an in-order queue that repeats goes round in the same order, and a shuffle
 test('the adjustments and captions panels come above the music screen while they are open, so their sliders take taps', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   assert.match(html, /#musicCover \{ position: fixed; z-index: 5;/);
-  assert.match(html, /body:has\(#dimPanel:not\(\[hidden\]\)\) #overlay, body:has\(#ccPanel:not\(\[hidden\]\)\) #overlay \{ z-index: 6; \}/);
+  assert.match(html, /body:has\(#dimPanel:not\(\[hidden\]\)\) #overlay, body:has\(#ccPanel:not\(\[hidden\]\)\) #overlay, body:has\(#audioPanel:not\(\[hidden\]\)\) #overlay \{ z-index: 6; \}/);
 });
 
 test('music has no Size or Move controls, and a size saved for films is not applied to it', () => {
