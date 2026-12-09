@@ -58,6 +58,7 @@
     .primary { background: #fff; color: #111; }
     .secondary { background: rgba(255,255,255,0.12); color: #eee; }
 .rating::before { content: ''; display: inline-block; width: 1em; height: 1em; margin-right: 3px; vertical-align: -0.12em; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f5c518' d='M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z'/%3E%3C/svg%3E") center / contain no-repeat; }
+    #subtitle a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
     #loading { position: relative; z-index: 1; padding: 40px; color: #888; }
 
     @media (max-width: 700px) {
@@ -93,7 +94,8 @@
   <script type="module">
     import { renderMetadata } from "/metadata.js";
     import { hydrateIcons, iconEl } from "/icons.js";
-    import { browseUrlFrom, carryBrowseView } from "/browse-location.js";
+    import { browseUrlFrom, browseUrlFor, carryBrowseView, readBrowseView, idFromKey } from "/browse-location.js";
+    import { isResumable } from "/music-queue.js";
     hydrateIcons();
     const fmtTime = (s) => {
       s = Math.max(0, Math.floor(s || 0));
@@ -124,9 +126,26 @@
       document.getElementById('title').textContent = isEpisode
         ? item.title
         : item.title;
-      document.getElementById('subtitle').textContent = isEpisode
-        ? `${item.showTitle || ''} ${item.season != null ? '· S' + item.season : ''}${item.episode != null ? 'E' + item.episode : ''}`.trim()
-        : '';
+      const subtitleEl = document.getElementById('subtitle');
+      if (isEpisode) {
+        // The show and the season this episode belongs to, each a link to its screen of the browse page.
+        const view = readBrowseView(location.search);
+        const tab = view.tab || item.librarySectionId || null;
+        const showId = idFromKey(item.grandparentKey);
+        const seasonId = idFromKey(item.parentKey);
+        const parts = [];
+        const link = (text, href) => {
+          if (!href) return text;
+          const a = document.createElement('a');
+          a.href = href;
+          a.textContent = text;
+          return a;
+        };
+        if (item.showTitle) parts.push(link(item.showTitle, showId && browseUrlFor({ tab, view: view.view, show: showId })));
+        if (item.season != null) parts.push(link(`Season ${item.season}`, showId && seasonId && browseUrlFor({ tab, view: view.view, show: showId, season: seasonId })));
+        if (item.episode != null) parts.push(`Episode ${item.episode}`);
+        parts.forEach((part, i) => { if (i) subtitleEl.append(' · '); subtitleEl.append(part); });
+      }
 
       const metaEl = document.getElementById('meta');
       renderMetadata(metaEl, item, { duration: true });
@@ -134,8 +153,12 @@
       document.getElementById('genres').textContent = (item.genres || []).join(' · ');
       document.getElementById('summary').textContent = item.summary || '';
 
+      const resumable = isResumable(item);
+      if (resumable) document.getElementById('playBtn').replaceChildren(iconEl('play'), ' Resume');
       document.getElementById('playBtn').addEventListener('click', () => {
         const playParams = new URLSearchParams({ key: item.ratingKey });
+        // Resume a bit before the stored offset so the last line of dialogue is not lost.
+        if (resumable) playParams.set('resume', String(Math.max(0, Math.floor(item.viewOffset / 1000) - 3)));
         carryBrowseView(location.search, playParams);
         window.location.href = `/canvas2?${playParams}`;
       });

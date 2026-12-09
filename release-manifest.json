@@ -157,6 +157,7 @@
   "test/music-host.test.js",
   "test/music-queue.test.js",
   "test/video-queue-browse.test.js",
+  "test/detail-first.test.js",
   "test/video-queue-player.test.js",
   "test/music-radio.test.js",
   "test/next-countdown.test.js",
