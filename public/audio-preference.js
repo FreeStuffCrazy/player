@@ -4,16 +4,17 @@
 const KEY = 'freeStuffCrazyPlayer.audioLanguage';
 const LANGUAGE = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/;
 
-export function readAudioLanguage(storage = globalThis.localStorage) {
+// (Reaching for the storage can itself throw when the browser blocks it, so that happens inside the try.)
+export function readAudioLanguage(storage) {
   try {
-    const stored = storage.getItem(KEY);
+    const stored = (storage ?? globalThis.localStorage).getItem(KEY);
     return stored && LANGUAGE.test(stored) ? stored : null;
   } catch { return null; }
 }
 
-export function writeAudioLanguage(language, storage = globalThis.localStorage) {
+export function writeAudioLanguage(language, storage) {
   try {
-    if (language && LANGUAGE.test(language)) storage.setItem(KEY, language);
+    if (language && LANGUAGE.test(language)) (storage ?? globalThis.localStorage).setItem(KEY, language);
   } catch { /* the choice is not kept */ }
 }
 

@@ -79,3 +79,14 @@ test('the player page has an Audio menu that restarts at the same spot and keeps
   assert.match(page, /Preparing captions/);
   assert.match(readFileSync(new URL('../server.js', import.meta.url), 'utf8'), /'Retry-After': '5'/);
 });
+
+test('storage the browser blocks does not stop the language being read or written', () => {
+  const had = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('SecurityError'); } });
+  try {
+    assert.equal(readAudioLanguage(), null);
+    assert.doesNotThrow(() => writeAudioLanguage('fr'));
+  } finally {
+    if (had) Object.defineProperty(globalThis, 'localStorage', had); else delete globalThis.localStorage;
+  }
+});
