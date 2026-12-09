@@ -67,8 +67,12 @@ async function fakeEmby(input, init = {}) {
   if (url.pathname === `/Users/${USER_ID}/Items/909`) {
     return json({
       Id: '909', Name: 'A Movie', Type: 'Movie', RunTimeTicks: 36_000_000_000, UserData: {},
+      Chapters: [{ StartPositionTicks: 0, MarkerType: 'Chapter' }, { StartPositionTicks: 120_000_000, MarkerType: 'IntroStart' }, { StartPositionTicks: 900_000_000, MarkerType: 'IntroEnd' }],
       MediaSources: [{ Id: 'mediasource_909', MediaStreams: [
         { Index: 0, Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 },
+        { Index: 1, Type: 'Audio', Language: 'eng', DisplayTitle: 'English (AC3 5.1)', Codec: 'ac3', Channels: 6, IsDefault: true },
+        { Index: 2, Type: 'Audio', Language: 'jpn', DisplayTitle: 'Japanese (AAC stereo)', Codec: 'aac', Channels: 2 },
+        { Index: 4, Type: 'Audio', Language: 'eng', Title: 'Commentary', DisplayTitle: 'English (Commentary)', Codec: 'aac', Channels: 2 },
         { Index: 3, Type: 'Subtitle', Language: 'eng', DisplayTitle: 'English (SUBRIP)', IsTextSubtitleStream: true },
         { Index: 5, Type: 'Subtitle', Language: 'fre', DisplayTitle: 'French (PGSSUB)', IsTextSubtitleStream: false },
       ] }],
@@ -116,6 +120,7 @@ const library = read => async (req, res) => { try { res.json(await read(source.l
 app.get('/lib/libraries', library(lib => lib.libraries()));
 app.get('/lib/items/:id', library((lib, req) => lib.libraryItems(req.params.id, {})));
 app.get('/lib/item/:id', library((lib, req) => lib.itemDetails(req.params.id)));
+app.get('/lib/audio/:id', library((lib, req) => lib.audioTracks(req.params.id)));
 app.get('/lib/call/:method/:id', library((lib, req) => lib[req.params.method](req.params.id, { view: req.query.view, genre: req.query.genre, start: Number(req.query.start) || undefined, size: Number(req.query.size) || undefined })));
 app.get('/lib/playlists', library(lib => lib.playlists()));
 app.get('/lib/playlist/:id', library((lib, req) => lib.playlistItems(req.params.id)));
@@ -179,6 +184,7 @@ test('libraries and items are shaped like the other sources', async () => {
   const details = await (await send('/lib/item/909')).json();
   assert.equal(details.videoCodec, 'hevc');
   assert.equal(details.resolution, '3840x2160');
+  assert.deepEqual(details.intro, { startMs: 12_000, endMs: 90_000 }, 'Emby marks an intro in the chapters');
   const asked = calls.findLast(call => call.path === `/Users/${USER_ID}/Items`);
   assert.equal(asked.headers['X-Emby-Token'], TOKEN);
   const listed = calls.findLast(call => call.path === `/Users/${USER_ID}/Items` && call.params.get('IncludeItemTypes')?.includes('Series'));
@@ -332,4 +338,17 @@ test('playlists are listed whatever they hold, and a stray track is not one', as
 test('a playlist can hold music and videos together, in order, and skips what it cannot play', async () => {
   const tracks = await (await send('/lib/playlist/700')).json();
   assert.deepEqual(tracks.map(item => [item.type, item.ratingKey, item.title, item.episode]), [['track', '503', 'The Song', 1], ['movie', '909', 'A Movie', undefined]]);
+});
+
+test('a film lists its sound tracks, and a chosen one is asked of Emby', async () => {
+  const listed = await (await send('/lib/audio/909')).json();
+  assert.equal(listed.defaultId, '1');
+  assert.deepEqual(listed.tracks.map(track => [track.id, track.language, track.extra, track.channels]), [['1', 'eng', false, 6], ['2', 'jpn', false, 2], ['4', 'eng', true, 2]]);
+  await send('/api/start?key=909&audio=2');
+  assert.equal(calls.findLast(call => call.path === '/Items/909/PlaybackInfo').params.get('AudioStreamIndex'), '2');
+  assert.equal(calls.findLast(call => call.path === '/videos/909/master.m3u8').params.get('AudioStreamIndex'), '2');
+  await send('/api/start?key=909&audio=9');
+  assert.equal(calls.findLast(call => call.path === '/Items/909/PlaybackInfo').params.has('AudioStreamIndex'), false, 'a track the item lacks is ignored');
+  await send('/api/start?key=909');
+  assert.equal(calls.findLast(call => call.path === '/videos/909/master.m3u8').params.has('AudioStreamIndex'), false);
 });

@@ -21,6 +21,7 @@ import { firstPluginWith, loadConfiguredPlugins } from './plugins.js';
 import { checkSourceConfig, createSources } from './sources.js';
 import { createAccountDirectory } from './accounts.js';
 import { TRACK_ID } from './subtitles.js';
+import { createSubtitleLoads } from './subtitle-loads.js';
 import { createPublicAccountIds } from './account-ids.js';
 import { safeReturnPath } from './public/safe-navigation.js';
 
@@ -615,18 +616,35 @@ library.get('/item/:id', libraryRoute((lib, req) => lib.itemDetails(req.params.i
 // Captions: the item's subtitle tracks, and one text track as WebVTT. A backend
 // without subtitle support just lists none.
 library.get('/subtitles/:id', libraryRoute(async (lib, req) => ({ tracks: typeof lib.subtitleTracks === 'function' ? await lib.subtitleTracks(req.params.id) : [] })));
+// The first ask for a large file's subtitles can take minutes while the media server extracts them. That runs as a job
+// of its own (subtitle-loads.js); a request waits a while, then answers 503 and the player asks again.
+const subtitleLoads = createSubtitleLoads({ waitMs: Number(process.env.SUBTITLE_WAIT_MS) > 0 ? Number(process.env.SUBTITLE_WAIT_MS) : undefined });
 library.get('/subtitle/:id/:track', async (req, res) => {
   if (!TRACK_ID.test(req.params.track)) return res.status(400).json({ error: 'Invalid track' });
   try {
-    const lib = sourceFor(req).library(req);
-    const text = typeof lib.subtitleText === 'function' ? await lib.subtitleText(req.params.id, req.params.track) : null;
-    if (text == null) return res.status(404).json({ error: 'No such subtitle track' });
+    const source = sourceFor(req);
+    const lib = source.library(req);
+    if (typeof lib.subtitleText !== 'function') return res.status(404).json({ error: 'No such subtitle track' });
+    // Whoever asks again gets the same job, and only they: the job loads with their own access.
+    const key = [viewerFor(req), source.id, req.params.id, req.params.track].join('|');
+    const loaded = await subtitleLoads.get(key, () => lib.subtitleText(req.params.id, req.params.track));
+    if (loaded.pending) {
+      res.set({ 'Retry-After': '5', 'Cache-Control': 'no-store' });
+      return res.status(503).json({ error: 'Preparing captions', code: 'SUBTITLES_PENDING' });
+    }
+    if (loaded.text == null) return res.status(404).json({ error: 'No such subtitle track' });
     res.set({ 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=600', 'X-Content-Type-Options': 'nosniff' });
-    res.send(text);
+    res.send(loaded.text);
   } catch (err) {
+    if (err.code === 'SUBTITLES_BUSY') {
+      res.set({ 'Retry-After': '15', 'Cache-Control': 'no-store' });
+      return res.status(503).json({ error: err.message, code: err.code });
+    }
     res.status(502).json({ error: safeError(err) });
   }
 });
+// The item's sound tracks and the one playback starts on. A backend without them lists none.
+library.get('/audio/:id', libraryRoute(async (lib, req) => (typeof lib.audioTracks === 'function' ? await lib.audioTracks(req.params.id) : { tracks: [], defaultId: null })));
 // Playlists of music, a playlist's tracks, and artists like an artist: none for a backend without them.
 library.get('/playlists', libraryRoute(async (lib) => (typeof lib.playlists === 'function' ? lib.playlists() : [])));
 library.get('/playlist/:id/items', libraryRoute(async (lib, req) => (typeof lib.playlistItems === 'function' ? lib.playlistItems(req.params.id) : [])));

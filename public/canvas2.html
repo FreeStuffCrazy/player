@@ -46,13 +46,13 @@
       color: #fff; font: 600 17px -apple-system, system-ui, sans-serif;
       box-shadow: 0 4px 16px rgba(0,0,0,.5); cursor: pointer; pointer-events: auto;
     }
-    #playNextBtn { background: #0878e6; font-variant-numeric: tabular-nums; }
+    #playNextBtn, #skipIntroBtn { background: #0878e6; font-variant-numeric: tabular-nums; }
     /* While counting down, hold the width so the shrinking number cannot nudge the buttons. */
     #playNextBtn.counting span:first-child { min-width: 16ch; }
-    #playNextBtn:active { background: #0668c8; }
+    #playNextBtn:active, #skipIntroBtn:active { background: #0668c8; }
     #cancelNextBtn { background: #41434c; }
     #cancelNextBtn:active { background: #565963; }
-    #playNextBtn svg { width: 24px; height: 24px; fill: currentColor; }
+    #playNextBtn svg, #skipIntroBtn svg { width: 24px; height: 24px; fill: currentColor; }
     #playbackSettings p { line-height: 1.45; }
     #settingsError { margin: 10px 0 0; font-size: 14px; color: #ffbdad; }
     .settingsActions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 22px; }
@@ -149,8 +149,8 @@
     /* The music screen (z-index 5) is above the whole overlay, so the adjustments and captions panels, which open
        upward over it, were under its queue and lyrics and got none of the taps. While one is open the overlay goes
        above the music screen, so the panel can be used and a tap anywhere else closes it. */
-    body:has(#dimPanel:not([hidden])) #overlay, body:has(#ccPanel:not([hidden])) #overlay { z-index: 6; }
-    #dimPanel, #ccPanel {
+    body:has(#dimPanel:not([hidden])) #overlay, body:has(#ccPanel:not([hidden])) #overlay, body:has(#audioPanel:not([hidden])) #overlay { z-index: 6; }
+    #dimPanel, #ccPanel, #audioPanel {
       position: absolute; right: 20px; bottom: calc(100% - 8px);
       display: flex; flex-direction: column; gap: 10px;
       width: min(380px, calc(100vw - 40px)); padding: 12px 16px;
@@ -164,13 +164,13 @@
     #controls #dimPanel button { width: auto; height: 44px; padding: 0 16px; font-size: 15px; flex: 1; }
     #controls #dimPanel button[aria-pressed="true"] { background: #0878e6; }
     #controls #dimPanel button:disabled { opacity: .45; cursor: default; }
-    #dimBtn[aria-expanded="true"], #ccBtn[aria-expanded="true"] { background: rgba(255,255,255,.3) !important; }
+    #dimBtn[aria-expanded="true"], #ccBtn[aria-expanded="true"], #audioBtn[aria-expanded="true"] { background: rgba(255,255,255,.3) !important; }
     #ccBtn[aria-pressed="true"] { background: #0878e6 !important; }
-    #ccBtn[hidden], #ccPanel[hidden] { display: none; }
-    #ccPanel { max-height: min(60vh, 420px); overflow-y: auto; }
-    #controls #ccPanel button { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; height: auto; min-height: 44px; padding: 8px 16px; font-size: 15px; text-align: left; }
-    #controls #ccPanel button[aria-checked="true"] { background: #0878e6; }
-    #ccPanel .ccNote { font-size: 12px; opacity: .75; white-space: nowrap; }
+    #ccBtn[hidden], #ccPanel[hidden], #audioBtn[hidden], #audioPanel[hidden] { display: none; }
+    #ccPanel, #audioPanel { max-height: min(60vh, 420px); overflow-y: auto; }
+    #controls #ccPanel button, #controls #audioPanel button { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; height: auto; min-height: 44px; padding: 8px 16px; font-size: 15px; text-align: left; }
+    #controls #ccPanel button[aria-checked="true"], #controls #audioPanel button[aria-checked="true"] { background: #0878e6; }
+    #ccPanel .ccNote, #audioPanel .ccNote { font-size: 12px; opacity: .75; white-space: nowrap; }
     #ccStatus { margin: 0; font-size: 13px; color: #ffbdad; min-height: 0; }
     #ccStatus:empty { display: none; }
     #soundSection[hidden] { display: none; }
@@ -477,7 +477,9 @@
         </div>
       </div>
  <div id="ccPanel" role="menu" aria-label="Captions" hidden></div>
+      <div id="audioPanel" role="menu" aria-label="Audio" hidden></div>
       <button id="ccBtn" title="Captions" aria-label="Captions" aria-haspopup="menu" aria-expanded="false" aria-controls="ccPanel" hidden><span data-icon="cc"></span></button>
+      <button id="audioBtn" title="Audio" aria-label="Audio" aria-haspopup="menu" aria-expanded="false" aria-controls="audioPanel" hidden><span data-icon="volume"></span></button>
       <button id="dimBtn" title="Adjust sound and picture" aria-label="Adjustments" aria-expanded="false" aria-controls="dimPanel"><span data-icon="tune"></span></button>
       <button id="settingsBtn" title="Playback settings" aria-label="Playback settings" aria-haspopup="dialog" aria-controls="playbackSettings"><span data-icon="gear"></span></button>
     </div>
@@ -485,6 +487,7 @@
 
   <!-- Floats over the video, outside the overlay so it stays up when the controls fade. -->
   <div id="nextActions">
+    <button id="skipIntroBtn" hidden aria-label="Skip intro" title="Skip intro"><span>Skip Intro</span><span data-icon="arrow-right"></span></button>
     <button id="cancelNextBtn" hidden aria-label="Cancel Play Next">Cancel</button>
     <button id="playNextBtn" hidden aria-label="Play next episode" title="Play next episode"><span>Play Next</span><span data-icon="arrow-right"></span></button>
   </div>
@@ -594,8 +597,9 @@
     import { QUALITY_LEVELS } from '/engine/quality-tiers.js';
     import { measureStartupQuality } from '/engine/startup-quality.js';
     import { QUALITY_STORAGE_KEY, describeQuality, readQualityPreference } from '/engine/quality-preference.js';
-    import { setupFullscreenButton } from '/fullscreen.js';
+    import { setupFullscreenButton, isTeslaBrowser, looksLikeCarBrowser } from '/fullscreen.js';
     import { parseVtt, pickTrack, preferenceFor, readPreference, writePreference, createCaptionLayer } from '/captions.js';
+    import { pickAudio, readAudioLanguage, writeAudioLanguage } from '/audio-preference.js';
     import { hydrateIcons, iconEl, iconSvg } from '/icons.js';
     import { readQueue, saveQueue, createQueue, positionOf, withIndex, visibleWindow, shuffleQueue, unshuffleQueue, nextPosition, nextRepeat, rollRadio, queueWindow, wrapsReshuffled, reshuffledForRepeat } from '/music-queue.js';
     import { gatherRadio, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
@@ -671,7 +675,7 @@
     }
     function scheduleFade() {
       clearTimeout(fadeTimer);
-      if (overlayPinned || keepControlsUp || document.getElementById('playbackSettings').open || !document.getElementById('dimPanel').hidden || !document.getElementById('ccPanel').hidden) return;
+      if (overlayPinned || keepControlsUp || document.getElementById('playbackSettings').open || !document.getElementById('dimPanel').hidden || !document.getElementById('ccPanel').hidden || !document.getElementById('audioPanel').hidden) return;
       fadeTimer = setTimeout(() => {
         overlay.style.opacity = '0';
         overlay.classList.remove('visible');
@@ -1148,6 +1152,7 @@
       const dimBtn = document.getElementById('dimBtn');
       function toggleDimPanel(open) {
         if (open && !ccPanel.hidden) toggleCaptionMenu(false);
+        if (open && !audioPanel.hidden) toggleAudioMenu(false);
         dimPanel.hidden = !open;
         dimBtn.setAttribute('aria-expanded', String(open));
         if (open) clearTimeout(fadeTimer); else { setMoving(false); scheduleFade(); }
@@ -1381,6 +1386,7 @@
           mediaControls?.update(player.state, { position: stats.mediaTime, duration: player.duration });
           if (isLive) return;
           updateNextButton();
+          updateSkipIntro();
           if (!userScrubbing) {
             seekBar.value = String(Math.floor(stats.mediaTime));
             timeLabel.textContent = `${fmtTime(stats.mediaTime)} / ${fmtTime(player.duration)}`;
@@ -1432,10 +1438,21 @@
       });
       setInterval(() => { if (player && activeCaption && !burnedCaption) captionLayer.update(player.clock.currentTime); }, 200);
 
-      async function loadCaptionText(track) {
-        const response = await fetch(`/api/library/subtitle/${encodeURIComponent(itemKey)}/${encodeURIComponent(track.id)}`, { cache: 'force-cache' });
-        if (!response.ok) throw new Error('Captions are not available right now.');
-        return parseVtt(await response.text());
+      // The first ask for a large file's captions can take minutes while the media server extracts them. The server says
+      // so (503, try again) and this asks again, for as long as the caption is still the one wanted.
+      const CAPTION_WAIT_MS = 180000;
+      async function loadCaptionText(track, { stillWanted = () => true, onWaiting = () => {} } = {}) {
+        const url = `/api/library/subtitle/${encodeURIComponent(itemKey)}/${encodeURIComponent(track.id)}`;
+        const started = Date.now();
+        for (;;) {
+          const response = await fetch(url, { cache: 'force-cache' });
+          if (response.ok) return parseVtt(await response.text());
+          const retryAfter = Number(response.headers.get('Retry-After')) || 5;
+          if (response.status !== 503 || !stillWanted() || Date.now() - started + retryAfter * 1000 > CAPTION_WAIT_MS) throw new Error('Captions are not available right now.');
+          onWaiting();
+          await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+          if (!stillWanted()) throw new Error('Captions are not available right now.');
+        }
       }
 
       function renderCaptionMenu(message = '') {
@@ -1461,7 +1478,7 @@
       function toggleCaptionMenu(open) {
         ccPanel.hidden = !open;
         ccBtn.setAttribute('aria-expanded', String(open));
-        if (open) { toggleDimPanel(false); clearTimeout(fadeTimer); } else scheduleFade();
+        if (open) { toggleDimPanel(false); toggleAudioMenu(false); clearTimeout(fadeTimer); } else scheduleFade();
       }
       ccBtn.addEventListener('click', () => toggleCaptionMenu(ccPanel.hidden));
       document.addEventListener('pointerdown', event => {
@@ -1491,7 +1508,10 @@
           return;
         }
         try {
-          const cues = track ? await loadCaptionText(track) : null;
+          const cues = track ? await loadCaptionText(track, {
+            stillWanted: () => version === captionChoiceVersion,
+            onWaiting: () => renderCaptionMenu('Preparing captions… (the first time can take a minute)'),
+          }) : null;
           if (version !== captionChoiceVersion) return;
           if (track) captionLayer.set(cues); else captionLayer.clear();
           activeCaption = track;
@@ -1522,9 +1542,73 @@
         if (chosen?.kind === 'burn') { burnedCaption = chosen; startSubtitle = chosen.id; activeCaption = chosen; }
         else if (chosen) {
           activeCaption = chosen;
-          loadCaptionText(chosen).then(cues => { if (activeCaption === chosen) captionLayer.set(cues); }, () => { activeCaption = null; renderCaptionMenu(); });
+          loadCaptionText(chosen, { stillWanted: () => activeCaption === chosen }).then(cues => { if (activeCaption === chosen) captionLayer.set(cues); }, () => { if (activeCaption === chosen) activeCaption = null; renderCaptionMenu(); });
         }
         renderCaptionMenu();
+      })();
+
+      // ---- Sound tracks ----
+      // Shown only when an item has more than one. Starting on another track restarts the stream at this spot, as
+      // choosing a burned-in caption does; the choice is carried in the address (?audio=<id>) and remembered as a
+      // language on this device, so the next episode starts in it too.
+      const audioBtn = document.getElementById('audioBtn');
+      const audioPanel = document.getElementById('audioPanel');
+      let audioTracks = [];
+      let activeAudio = null;
+      let startAudio = null;
+
+      function renderAudioMenu() {
+        audioPanel.replaceChildren();
+        for (const track of audioTracks) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.setAttribute('role', 'menuitemradio');
+          button.setAttribute('aria-checked', String(track.id === activeAudio));
+          const text = document.createElement('span');
+          text.textContent = track.label;
+          button.append(text);
+          if (track.extra) { const hint = document.createElement('span'); hint.className = 'ccNote'; hint.textContent = 'commentary'; button.append(hint); }
+          button.addEventListener('click', () => chooseAudio(track));
+          audioPanel.append(button);
+        }
+      }
+      function toggleAudioMenu(open) {
+        audioPanel.hidden = !open;
+        audioBtn.setAttribute('aria-expanded', String(open));
+        if (open) { toggleDimPanel(false); toggleCaptionMenu(false); clearTimeout(fadeTimer); } else scheduleFade();
+      }
+      audioBtn.addEventListener('click', () => toggleAudioMenu(audioPanel.hidden));
+      document.addEventListener('pointerdown', event => {
+        if (!audioPanel.hidden && !audioPanel.contains(event.target) && !audioBtn.contains(event.target)) toggleAudioMenu(false);
+      });
+      document.addEventListener('keydown', event => { if (event.key === 'Escape' && !audioPanel.hidden) toggleAudioMenu(false); });
+      function chooseAudio(track) {
+        if (track.id === activeAudio) { toggleAudioMenu(false); return; }
+        writeAudioLanguage(track.language);
+        const next = new URL(location.href);
+        next.searchParams.set('audio', track.id);
+        // Captions carry over as they are.
+        next.searchParams.delete('subtitle');
+        next.searchParams.delete('cc');
+        if (burnedCaption) next.searchParams.set('subtitle', burnedCaption.id);
+        else if (activeCaption) next.searchParams.set('cc', activeCaption.id);
+        if (player) next.searchParams.set('resume', String(player.clock.currentTime));
+        next.searchParams.set('paused', player?.state === 'paused' ? '1' : '0');
+        location.replace(next);
+      }
+      // Which tracks there are and which to start on, found before playback starts. Never holds playback up for long.
+      const audioReady = (async () => {
+        if (isLive || !itemKey) return;
+        let found = { tracks: [], defaultId: null };
+        try {
+          const response = await fetch(`/api/library/audio/${encodeURIComponent(itemKey)}`, { signal: AbortSignal.timeout(3000) });
+          if (response.ok) found = await response.json();
+        } catch { /* playback goes ahead on the server's own pick */ }
+        audioTracks = Array.isArray(found.tracks) ? found.tracks : [];
+        if (audioTracks.length < 2) return;
+        startAudio = activeAudio = pickAudio(audioTracks, { asked: urlParams.get('audio'), language: readAudioLanguage(), defaultId: found.defaultId });
+        audioBtn.hidden = false;
+        renderAudioMenu();
       })();
 
       // The next episode of a show. Play Next appears once playback passes the
@@ -1536,6 +1620,10 @@
       let movingOn = false;
       const playNextBtn = document.getElementById('playNextBtn');
       const cancelNextBtn = document.getElementById('cancelNextBtn');
+      const skipIntroBtn = document.getElementById('skipIntroBtn');
+      // The intro Plex has found for this item, in seconds ({ start, end }), or null.
+      let introRange = null;
+      let creditsAt = null; // seconds in where the credits start, when the server knows
       const playNextLabel = playNextBtn.firstElementChild;
       let declinedNext = false;
       // A track: nothing to look at but the cover, and the next track follows at once, without a countdown.
@@ -1987,7 +2075,7 @@
           const ms = Math.round(trackDuration * 1000);
           fetch('/api/library/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-            body: JSON.stringify({ ratingKey: finished.key, timeMs: plan.leftAtMs ?? ms, state: 'stopped', durationMs: ms }),
+            body: JSON.stringify({ ratingKey: finished.key, timeMs: plan.leftAtMs ?? ms, state: 'stopped', durationMs: ms, device: deviceKind }),
           }).catch(() => {});
         }
         // (Its stream was replaced when this one's started, so there is nothing to release.)
@@ -2179,12 +2267,23 @@
         playNextBtn.classList.remove('counting');
         cancelNextBtn.hidden = true;
       }
+      // Skip Intro shows for as long as the intro plays, and takes the viewer to where it ends.
+      function updateSkipIntro() {
+        const at = player?.clock?.currentTime;
+        skipIntroBtn.hidden = !(introRange && Number.isFinite(at) && at >= introRange.start && at < introRange.end - 1);
+      }
+      skipIntroBtn.addEventListener('click', () => {
+        if (!introRange) return;
+        skipIntroBtn.hidden = true;
+        void player.seek(introRange.end);
+      });
       function updateNextButton() {
         if (nextCountdown.active) return;
         if (isMusic || queue.length) { playNextBtn.hidden = true; return; } // the controls have Next
         const length = player?.duration;
-        playNextBtn.hidden = !(nextEpisode && Number.isFinite(length) && length > 0
-          && player.clock.currentTime / length >= watchedAt);
+        // When the credits start, if the server says where; otherwise once the episode counts as watched.
+        const reached = creditsAt != null ? player.clock.currentTime >= creditsAt : player.clock.currentTime / length >= watchedAt;
+        playNextBtn.hidden = !(nextEpisode && Number.isFinite(length) && length > 0 && reached);
       }
       // At the end of an episode, give the viewer a few seconds to cancel before moving on. A track, or a video in a queue
       // (a playlist, or a library played through), is followed at once.
@@ -2308,6 +2407,8 @@
               showMusicTrack(item, { initial: true });
               return;
             }
+            if (item.credits?.startMs > 0) creditsAt = item.credits.startMs / 1000;
+            if (item.intro && item.intro.endMs > item.intro.startMs) introRange = { start: item.intro.startMs / 1000, end: item.intro.endMs / 1000 };
             videoTitle = item.showTitle
               ? `${item.showTitle} — S${item.season}E${item.episode} ${item.title}`
               : item.title;
@@ -2411,6 +2512,9 @@
 
       // Serialize progress reports and reject stale timestamps to avoid rewinding Plex state.
       let lastReportedMs = -1;
+      // What the viewer is on, told to the server so the media server can name it (current Tesla software does not
+      // say so in its user agent).
+      const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
       let reportInFlight = false;
       function reportProgress(state, { useBeacon = false } = {}) {
         if (!itemKey) return;
@@ -2419,7 +2523,7 @@
         if (!useBeacon && reportInFlight) return;
         lastReportedMs = timeMs;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
-        const body = { ratingKey: itemKey, timeMs, state, durationMs };
+        const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind };
         if (useBeacon && navigator.sendBeacon) {
           navigator.sendBeacon('/api/library/progress', new Blob([JSON.stringify(body)], { type: 'application/json' }));
         } else {
@@ -2590,7 +2694,7 @@
       }
 
       if (await rejectBlockedPlayback()) return;
-      await captionsReady;
+      await Promise.all([captionsReady, audioReady]);
 
       if (isLive) {
         if (!hasQualityOverride) {
@@ -2615,7 +2719,9 @@
         log(`Loading video at ${currentQuality} quality…`);
         const startParams = queueData ? musicStartParams({ quality: currentQuality, playbackId }) : new URLSearchParams({ quality: currentQuality, playbackId });
         if (itemKey) startParams.set('key', itemKey);
+        startParams.set('device', deviceKind);
         if (startSubtitle) startParams.set('subtitle', startSubtitle);
+        if (startAudio) startParams.set('audio', startAudio);
         const startUrl = `/api/start?${startParams}`;
         // A lower tier means the connection already looked weak, so download
         // further ahead whenever it has capacity to spare.

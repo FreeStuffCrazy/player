@@ -12,6 +12,7 @@ import { createCookieSealer, packSession, unpackSession, SESSION_COOKIE_NAME } f
 import { adminSpec, adminConfigured } from './admin-auth.js';
 import { serverPrompt } from './jellyfin-source.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TRACK_ID } from './subtitles.js';
+import { askedAudioTrack, audioTracksOfSource } from './audio-tracks.js';
 import { isTimeout, sendMediaServerSlow } from './media-server-wait.js';
 
 const LOGIN_COOKIE_NAME = 'freeStuffCrazyPlayerEmbyLogin';
@@ -718,6 +719,13 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
         const video = item.MediaSources?.[0]?.MediaStreams?.find(stream => stream.Type === 'Video');
         const type = typeOf(item);
         const track = type === 'track';
+        // Emby marks an intro in the item's chapters: one of type IntroStart, and one of IntroEnd where it ends.
+        const chapters = Array.isArray(item.Chapters) ? item.Chapters : [];
+        const introStart = chapters.find(chapter => chapter.MarkerType === 'IntroStart');
+        const introEnd = chapters.find(chapter => chapter.MarkerType === 'IntroEnd');
+        const intro = introStart && introEnd && introEnd.StartPositionTicks > introStart.StartPositionTicks
+          ? { startMs: ms(introStart.StartPositionTicks), endMs: ms(introEnd.StartPositionTicks) } : null;
+        const creditsStart = chapters.find(chapter => chapter.MarkerType === 'CreditsStart' && chapter.StartPositionTicks > 0);
         return {
           ratingKey: String(item.Id),
           type,
@@ -744,6 +752,8 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
           ...(track ? { artist: artistName(item), album: item.Album || null } : {}),
           videoCodec: video?.Codec,
           resolution: video ? `${video.Width}x${video.Height}` : null,
+          ...(intro ? { intro } : {}),
+          ...(creditsStart ? { credits: { startMs: ms(creditsStart.StartPositionTicks) } } : {}),
         };
       },
       // An artist's most played tracks.
@@ -805,9 +815,14 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
         const { streams, sourceId } = await subtitleStreams(credential, itemId);
         const stream = streams.find(candidate => String(candidate.Index) === String(trackId));
         if (!stream?.IsTextSubtitleStream || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
-        const response = await request(`/Videos/${itemId}/${sourceId}/Subtitles/${Number(stream.Index)}/Stream.srt`, { credential, timeoutMs: 120000 });
+        const response = await request(`/Videos/${itemId}/${sourceId}/Subtitles/${Number(stream.Index)}/Stream.srt`, { credential, timeoutMs: 180_000 });
         if (!response.ok) { await response.body?.cancel(); throw new Error(`Emby subtitle ${response.status}`); }
         return toWebVtt(await readSubtitleText(response));
+      },
+      // The item's sound tracks and the one playback starts on.
+      async audioTracks(itemId) {
+        const item = await api(`/Users/${credential.userId}/Items/${itemId}`, { credential });
+        return typeOf(item) === 'track' ? { tracks: [], defaultId: null } : audioTracksOfSource(item?.MediaSources?.[0]);
       },
       async search(text) {
         const data = await userItems({ SearchTerm: text, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo,Episode', Limit: '30', Fields: ITEM_FIELDS });
@@ -960,7 +975,10 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
     // with video and audio together under the cap.
     const capKbps = server.maxBitrateKbps;
     // A track is played as music: sound only, at its own rate. (If the server will not say, it is a video, as before.)
-    const music = typeOf(await api(`/Users/${credential.userId}/Items/${itemId}`, { credential }).catch(() => null) || {}) === 'track';
+    const details = await api(`/Users/${credential.userId}/Items/${itemId}`, { credential }).catch(() => null);
+    const music = typeOf(details || {}) === 'track';
+    // The sound track the viewer chose (?audio=<stream index>), if the item has it; otherwise the server's own pick.
+    const audio = music ? null : askedAudioTrack(audioTracksOfSource(details?.MediaSources?.[0]).tracks, req.query.audio);
     const asked = QUALITY_LEVELS.includes(req.query.quality) ? req.query.quality : 'high';
     const quality = capKbps && asked === 'ultra' ? 'high' : normalizeQuality(asked);
     const tier = { ...qualityTiers(config.plex.videoBitrate)[quality] };
@@ -976,6 +994,7 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
       UserId: credential.userId, MaxStreamingBitrate: String(music ? musicBitrate : videoBitrate + AUDIO_BITRATE), EnableDirectPlay: 'false',
       EnableDirectStream: 'false', EnableTranscoding: 'true', AutoOpenLiveStream: 'false', StartTimeTicks: '0',
       SubtitleStreamIndex: subtitle ?? '-1',
+      ...(audio ? { AudioStreamIndex: audio } : {}),
     });
     const info = await api(`/Items/${itemId}/PlaybackInfo?${params}`, {
       credential, method: 'POST', timeoutMs: 15000,
@@ -1005,6 +1024,7 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
       master.searchParams.set('VideoBitrate', String(videoBitrate));
       master.searchParams.set('AudioBitrate', String(AUDIO_BITRATE));
     }
+    if (audio) master.searchParams.set('AudioStreamIndex', audio);
     // Emby burns subtitles in whenever the playlist asks for any subtitle index, even
     // -1, so only a chosen track that cannot be shown as text names one.
     master.searchParams.delete('SubtitleStreamIndex');

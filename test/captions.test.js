@@ -83,7 +83,7 @@ test('the player page has the caption button, menu and routes, and restarts for 
   assert.match(page, /\/api\/library\/subtitle\//);
   assert.match(page, /startParams\.set\('subtitle'/);
   assert.match(page, /searchParams\.set\('subtitle'/);
-  assert.match(page, /await captionsReady/);
+  assert.match(page, /await Promise\.all\(\[captionsReady, audioReady\]\)/, 'playback waits for the captions and the sound tracks to be found');
   const icons = readFileSync(new URL('../public/icons.js', import.meta.url), 'utf8');
   assert.match(icons, /\n  cc: '/);
 });

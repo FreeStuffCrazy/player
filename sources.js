@@ -13,7 +13,8 @@
 //                                     showSeasons, showEpisodes, seasonEpisodes,
 //                                     itemDetails, search, continueWatching,
 //                                     and optionally subtitleTracks(itemId) and
-//                                     subtitleText(itemId, trackId) (see subtitles.js)
+//                                     subtitleText(itemId, trackId) (see subtitles.js),
+//                                     and audioTracks(itemId) (see audio-tracks.js)
 //   sendThumbnail(req, res)
 //   watchState                     -- reportProgress, markWatched, markUnwatched
 //   playback                       -- start, proxy, stop, directCapable, mediaOrigin
