@@ -8,6 +8,8 @@
     id = (crypto.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`).slice(0, 64);
     try { sessionStorage.setItem('player-screen', id); } catch { /* fine */ }
   }
+  // Media players that load an address themselves (not through fetch) add it from here.
+  window.playerScreenId = id;
   const ours = url => { try { const u = new URL(url, location.origin); return u.origin === location.origin ? u : null; } catch { return null; } };
 
   const nativeFetch = window.fetch.bind(window);

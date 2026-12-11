@@ -42,10 +42,13 @@ export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, no
       return false;
     },
     async stopOwner(owner) { return run(owner, stopState, { create: false }); },
-    // Every screen of a session, e.g. when it signs out.
+    // Every screen is attempted; if any couldn't be stopped (one is busy starting), that is
+    // reported, so a profile switch doesn't go ahead while a stream is still being set up.
     async stopSession(sessionId) {
-      await Promise.all([...viewers.keys()].filter(owner => inSession(owner, sessionId))
-        .map(owner => run(owner, stopState, { create: false }).catch(() => {})));
+      const results = await Promise.allSettled([...viewers.keys()].filter(owner => inSession(owner, sessionId))
+        .map(owner => run(owner, stopState, { create: false })));
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
     },
     async prune() {
       await Promise.all([...viewers].filter(([owner, state]) => !locks.has(owner) && now() - state.touched >= idleMs)

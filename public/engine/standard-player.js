@@ -2,6 +2,18 @@ import { Input, BufferSource, ALL_FORMATS } from '../vendor/mediabunny.mjs';
 import { mp4InitEnd, joinBytes } from './mp4-init.js';
 import { HLS_LOAD_POLICIES } from './media-retry.js';
 
+// The video element and hls.js load the start address themselves, not through fetch, so the page's
+// screen goes in the address; the server keeps this screen's stream apart from the other screen's.
+export function withScreen(url, env = globalThis) {
+  const id = env.playerScreenId;
+  if (!id) return url;
+  try {
+    const target = new URL(url, env.location?.origin || 'http://localhost');
+    if (env.location?.origin && target.origin !== env.location.origin) return url;
+    target.searchParams.set('screen', id);
+    return /^[a-z][a-z0-9+.-]*:/i.test(String(url)) ? target.href : target.pathname + target.search;
+  } catch { return url; }
+}
 const MediaSourceClass = () => globalThis.MediaSource || globalThis.ManagedMediaSource;
 
 function eventPromise(target, event, signal, timeoutMs = 20000, operation) {
@@ -81,6 +93,7 @@ export class StandardPlayer {
     this.resetting = false;
   }
   async load(url) {
+    url = withScreen(url);
     this.reset(); this.isLive = false; this.setState('loading');
     const signal = this.liveAbort.signal;
     const ready = eventPromise(this.video, 'loadedmetadata', signal);

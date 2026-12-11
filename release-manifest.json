@@ -100,6 +100,7 @@
   "test/canvas-player-frames.test.js",
   "test/watch-time-meter.test.js",
   "test/screen-id.test.js",
+  "test/standard-screen.test.js",
   "test/release-security.test.js",
   "test/security.test.js",
   "test/server-wait.test.js",

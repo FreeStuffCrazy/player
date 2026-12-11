@@ -107,3 +107,15 @@ test('the page script tags same-origin requests with its screen and leaves other
     }
   }
 });
+
+test('a screen that is busy starting is reported when its session is stopped, and the others still stop', async () => {
+  const stopped = [];
+  const sessions = createPlaybackSessions({ stop: async active => stopped.push(active.sessionId) });
+  await sessions.run(owner('s1', REAR), async state => { state.active = { sessionId: 'rear-1' }; });
+  let release;
+  const holding = sessions.run(owner('s1', FRONT), () => new Promise(resolve => { release = resolve; }));
+  await assert.rejects(sessions.stopSession('s1'), /already in progress/);
+  assert.deepEqual(stopped, ['rear-1']);
+  release();
+  await holding;
+});
