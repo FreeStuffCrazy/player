@@ -20,6 +20,7 @@ import * as localProgress from './local-progress.js';
 import { adminConfigured, adminSpec, plexEmail } from './admin-auth.js';
 import { firstPluginWith } from './plugins.js';
 import { createPlexAccountDirectory } from './plex-account-directory.js';
+import { screenFor } from './screen-id.js';
 
 const PLAYLIST_LIMIT = 4 * 1024 * 1024;
 
@@ -44,8 +45,10 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     return /\bTesla(?:\/|\s)|\bQtCarBrowser\b/i.test(String(req?.headers?.['user-agent'] || '')) ? 'Tesla' : 'Web Browser';
   }
   function plexHeaders(token, req = null) {
+    // Each screen is its own Plex client, so starting a stream on one doesn't end the other's.
+    const screen = screenFor(req);
     return {
-      'X-Plex-Client-Identifier': CLIENT_ID,
+      'X-Plex-Client-Identifier': screen ? `${CLIENT_ID}-${screen}` : CLIENT_ID,
       ...plexDeviceHeaders(PRODUCT_NAME),
       ...(req ? { 'X-Plex-Device': deviceNameFor(req), 'X-Plex-Device-Name': deviceNameFor(req) } : {}),
       'X-Plex-Version': '1.0',

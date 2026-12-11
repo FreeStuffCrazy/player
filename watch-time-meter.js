@@ -1,3 +1,5 @@
+import { inSession } from './screen-id.js';
+
 // Server-clock accounting shared by live streams and Plex. Heartbeats report only
 // playback state; media positions and seeks never determine time charged.
 // getStreamLimit returns a positive per-account cap; anything else means unlimited.
@@ -82,6 +84,10 @@ export function createWatchTimeMeter({recordUsage,getQuotaStatus,getStreamLimit=
     const entry=viewers.get(viewer);if(!entry)return;
     await settle(entry);viewers.delete(viewer);
   }
+  // Every screen of a session, e.g. when it signs out.
+  async function stopSession(sessionId) {
+    for(const viewer of [...viewers.keys()])if(inSession(viewer,sessionId))await stop(viewer);
+  }
   async function close() {await tick();viewers.clear();}
   // Streams playing right now (not paused, expired or out of time), one entry
   // per viewer; only the account key is given.
@@ -90,5 +96,5 @@ export function createWatchTimeMeter({recordUsage,getQuotaStatus,getStreamLimit=
       .filter(entry=>entry.state==='playing' && !entry.exhausted && !entry.expired && now()<=liveUntil(entry))
       .map(entry=>({accountKey:entry.accountKey}));
   }
-  return {begin,setKind,heartbeat,tick,stop,close,atStreamLimit,activeStreams};
+  return {begin,setKind,heartbeat,tick,stop,stopSession,close,atStreamLimit,activeStreams};
 }

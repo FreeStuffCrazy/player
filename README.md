@@ -52,6 +52,21 @@ In a Tesla, Canvas playback is the default. It needs HTTPS and is what lets a pa
 
 The CC button in the player bar turns captions on or off. The [FAQ](FAQ.md) also covers captions, sound and steering wheel issues.
 
+## Playing on the rear screen
+
+The car must be in **Park** to start it. Once it is running, it keeps working.
+
+1. On the rear screen, switch to anything **except Theater**.
+2. On the front screen, open the browser and go to `player.freestuffcrazy.com` (or your own hosted player).
+3. Sign in with your media server.
+4. Tap the **full screen** button at the top right.
+5. Click through the YouTube screen that appears.
+6. Wait until the player interface shows on the front screen.
+7. On the rear screen, switch to the **Theater** tab. The player interface should now show there too.
+8. Choose a title and press Play.
+
+Follow the order: the rear screen has to be off Theater until the player is up on the front. If it stays blank, move it off Theater, repeat steps 4 to 6 on the front, then switch back to Theater. If you sign out or the front screen reloads, put the car back in Park and start again.
+
 ## For developers
 
 Use Node.js 24: run `npm ci`, configure `.env`, run `npm start`, and open `http://localhost:3000`. Run `npm test` to check changes. See [plugin development](PLUGIN_DEVELOPMENT.md) and [contributing](CONTRIBUTING.md).

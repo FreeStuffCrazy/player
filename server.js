@@ -12,6 +12,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unli
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
 import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
+import { pageLogoUrl, withPageLogo } from './page-logo.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
 import { securityHeaders, sameOriginRequests, rateLimit, mediaProxyPath, safeError, accessLog } from './security.js';
@@ -24,6 +25,7 @@ import { TRACK_ID } from './subtitles.js';
 import { createSubtitleLoads } from './subtitle-loads.js';
 import { createPublicAccountIds } from './account-ids.js';
 import { safeReturnPath } from './public/safe-navigation.js';
+import { screenFor, owner } from './screen-id.js';
 
 const ITEM_KEY = process.env.ITEM_KEY;
 const PORT = process.env.PORT || 3000;
@@ -99,7 +101,11 @@ const playbackSessions = createPlaybackSessions({
   // Each stream records which source started it, and that source stops it.
   stop: active => (sources.get(active.source) || defaultSource).playback.stop(active),
 });
-const viewerFor = req => sessionSourceFor(req)?.auth.getSessionId(req) || (!config.auth.enabled ? 'local-auth-disabled' : null);
+// The signed-in session, however many screens it is playing on.
+const sessionIdFor = req => sessionSourceFor(req)?.auth.getSessionId(req) || (!config.auth.enabled ? 'local-auth-disabled' : null);
+// A playback belongs to a session and the screen playing it, so a Tesla's front and rear screens
+// (one browser profile, one session) don't replace each other's stream.
+const viewerFor = req => owner(sessionIdFor(req), screenFor(req));
 setInterval(() => playbackSessions.prune().catch(() => console.error('Playback cleanup failed')), 60000).unref();
 
 async function stopState(state) {
@@ -238,8 +244,8 @@ app.get('/api/playback-speed', rateLimit({ maximum: 20 }), async (req, res) => {
 
 // Stop this viewer's stream and watch-time lease, e.g. before switching profiles.
 async function endPlayback(req) {
-  await stopOwner(req);
-  await watchTimeMeter.stop(viewerFor(req));
+  await playbackSessions.stopSession(sessionIdFor(req));
+  await watchTimeMeter.stopSession(sessionIdFor(req));
 }
 
 // Each source's own sign-in routes.
@@ -312,8 +318,8 @@ app.get('/api/plugin/frontend', async (req, res) => {
 });
 
 app.post('/api/auth/logout', async (req, res) => {
-  try { await stopOwner(req); } catch { /* Login revocation must still succeed. */ }
-  await watchTimeMeter.stop(viewerFor(req)).catch(() => {});
+  try { await playbackSessions.stopSession(sessionIdFor(req)); } catch { /* Login revocation must still succeed. */ }
+  await watchTimeMeter.stopSession(sessionIdFor(req)).catch(() => {});
   sourceFor(req).auth.clearSession(req, res);
   res.json({ ok: true });
 });
@@ -321,8 +327,8 @@ app.post('/api/auth/logout', async (req, res) => {
 // Sessions are stateless cookies, so plain sign-out only clears this browser.
 // This rejects every cookie the account was issued, on every device.
 app.post('/api/auth/logout-everywhere', async (req, res) => {
-  try { await stopOwner(req); } catch { /* Revocation must still succeed. */ }
-  await watchTimeMeter.stop(viewerFor(req)).catch(() => {});
+  try { await playbackSessions.stopSession(sessionIdFor(req)); } catch { /* Revocation must still succeed. */ }
+  await watchTimeMeter.stopSession(sessionIdFor(req)).catch(() => {});
   try {
     const source = sessionSourceFor(req);
     if (!source) throw new Error('Not authenticated');
@@ -564,7 +570,7 @@ const pluginRouteContext = {
 for (const p of plugins) await p.registerRoutes?.(app, pluginRouteContext);
 
 app.get('/proxy/*', (req, res) => sourceFor(req).playback.proxy(req, res, {
-  ownsSession: sessionId => playbackSessions.owns(viewerFor(req), sessionId),
+  ownsSession: id => playbackSessions.ownsInSession(sessionIdFor(req), id),
 }));
 
 // Library browsing and watch state for the signed-in source. /api/plex is the
@@ -732,6 +738,17 @@ app.get('/vendor/hls.mjs', (_req, res) => {
 if (process.env.NODE_ENV !== 'production') {
   const swapped = readFileSync('public/favicon.svg', 'utf8').replace(/#10254a|#ffc233/gi, color => (color.toLowerCase() === '#10254a' ? '#ffc233' : '#10254a'));
   app.get('/favicon.svg', (_req, res) => res.type('image/svg+xml').set('Cache-Control', 'no-cache').send(swapped));
+}
+
+// A plugin can supply another address for the pages' logo (getLogoUrl).
+const logoUrl = pageLogoUrl(await firstPluginWith(plugins, 'getLogoUrl')?.getLogoUrl());
+if (logoUrl) {
+  // Read on each request: the security headers hash the file on each request, so a copy kept from start-up
+  // would stop matching its own hashes after an edit.
+  app.get(['/login', '/login.html', '/browse', '/browse.html'], (req, res) => {
+    const name = req.path.replace(/^\/|\.html$/g, '');
+    res.type('html').send(withPageLogo(readFileSync(`public/${name}.html`, 'utf8'), logoUrl));
+  });
 }
 
 // Use browse.html as the landing page.

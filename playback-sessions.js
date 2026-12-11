@@ -1,3 +1,5 @@
+import { inSession } from './screen-id.js';
+
 export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, now = Date.now }) {
   const viewers = new Map();
   const locks = new Map();
@@ -32,7 +34,22 @@ export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, no
       if (!state || state.active?.sessionId !== id) return false;
       state.touched = now(); return true;
     },
+    // Whether a stream with this ID was started by any screen of the session.
+    ownsInSession(sessionId, id) {
+      for (const [owner, state] of viewers) {
+        if (inSession(owner, sessionId) && state.active?.sessionId === id) { state.touched = now(); return true; }
+      }
+      return false;
+    },
     async stopOwner(owner) { return run(owner, stopState, { create: false }); },
+    // Every screen is attempted; if any couldn't be stopped (one is busy starting), that is
+    // reported, so a profile switch doesn't go ahead while a stream is still being set up.
+    async stopSession(sessionId) {
+      const results = await Promise.allSettled([...viewers.keys()].filter(owner => inSession(owner, sessionId))
+        .map(owner => run(owner, stopState, { create: false })));
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    },
     async prune() {
       await Promise.all([...viewers].filter(([owner, state]) => !locks.has(owner) && now() - state.touched >= idleMs)
         .map(([owner]) => run(owner, stopState, { create: false })));
