@@ -123,3 +123,17 @@ test('without an artist to fall back on, the album alone is still a queue', asyn
   const list = await gatherAlbumRadio({ fetchJson: async () => [], albumTracks: album, random: fixed() });
   assert.equal(list.length, album.length);
 });
+
+test('lists of similar tracks that overlap each still give their share', () => {
+  const same = tracks('s', 40);
+  const list = mixRadio({ artistTracks: [], similarTracks: [same, same, same, same, same], random: fixed() });
+  assert.equal(list.length, 5 * PER_SIMILAR, 'every list adds its own tracks, not only the first');
+  assert.equal(new Set(list.map(track => track.ratingKey)).size, list.length);
+});
+
+test('tracks an artist has beyond the share taken are still free for the similar lists', () => {
+  const own = tracks('a', OWN_TRACKS + 6);
+  const list = mixRadio({ artistTracks: own, similarTracks: [own], random: fixed() });
+  assert.ok(list.length > OWN_TRACKS + 1, 'the artist\'s leftover tracks can come from a similar list');
+  assert.equal(new Set(list.map(track => track.ratingKey)).size, list.length);
+});

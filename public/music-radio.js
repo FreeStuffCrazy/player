@@ -23,11 +23,22 @@ export function mixRadio({ artistTracks, similarTracks = [], random = Math.rando
   const seen = new Set([...exclude].map(String));
   const fresh = track => track?.ratingKey != null && !seen.has(String(track.ratingKey)) && (seen.add(String(track.ratingKey)), true);
 
+  // Takes up to `count` tracks not yet seen, and marks only those as seen: a track left behind by one list is still
+  // free for the next (lists of similar tracks overlap).
+  const take = (tracks, count) => {
+    const picked = [];
+    for (const track of tracks) {
+      if (picked.length >= count) break;
+      if (fresh(track)) picked.push(track);
+    }
+    return picked;
+  };
+
   const own = shuffled(artistTracks, random);
   const first = own.find(fresh);
   const mix = [
-    ...own.filter(fresh).slice(0, OWN_TRACKS),
-    ...similarTracks.flatMap(tracks => shuffled(tracks, random).filter(fresh).slice(0, PER_SIMILAR)),
+    ...take(own, OWN_TRACKS),
+    ...similarTracks.flatMap(tracks => take(shuffled(tracks, random), PER_SIMILAR)),
   ];
   const rest = shuffled(mix, random).slice(0, Math.max(0, size - (first ? 1 : 0)));
   return first ? [first, ...rest] : rest;
