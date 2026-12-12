@@ -242,3 +242,19 @@ test('a queue remembers which of its entries are videos, so a playlist can hold 
   assert.deepEqual(queue.items.map(item => item.video), [undefined, true, true]);
   assert.equal('video' in queue.items[0], false, 'a track carries no flag');
 });
+
+test('an album radio queue remembers the tracks to find more like, and keeps only valid keys', () => {
+  const items = [{ ratingKey: '1', title: 'a' }, { ratingKey: '2', title: 'b' }];
+  const queue = createQueue({ items, radio: { seedKeys: ['5', '6', 'bad key!', 7], artistKey: '9', extra: 'x' } });
+  assert.deepEqual(queue.radio, { artistKey: '9', seedKeys: ['5', '6', '7'] });
+  assert.deepEqual(createQueue({ items, radio: { artistKey: '9' } }).radio, { artistKey: '9' });
+  assert.equal(createQueue({ items, radio: { seedKeys: ['bad key!'] } }).radio, null);
+  assert.equal(createQueue({ items, radio: { artistKey: '../x' } }).radio, null);
+});
+
+test('a saved album radio reads back with its seeds', () => {
+  const storage = memory();
+  const queue = createQueue({ items: [{ ratingKey: '1', title: 'a' }], radio: { seedKeys: ['5'], artistKey: '9' } });
+  saveQueue(storage, queue);
+  assert.deepEqual(readQueue(storage, queue.id).radio, { seedKeys: ['5'], artistKey: '9' });
+});

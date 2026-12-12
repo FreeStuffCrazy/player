@@ -47,3 +47,27 @@ export async function gatherRadio({ fetchJson, artistKey, exclude = [], size = R
 // A radio is a window that rolls along: the tracks already played go from the front (all but the last few,
 // kept so Previous still has somewhere to go) and new ones are added to the end, so it stays RADIO_SIZE long.
 export const RADIO_KEEP_PLAYED = 10;
+
+// Album radio: the album's own tracks, then tracks that sound like them. A few of the album's tracks are the
+// seeds, each asked for what sounds like it; a source with nothing to say (a library Plex has not analysed)
+// falls back to the album artist's radio, so the button always has something to play.
+export const ALBUM_SEEDS = 5;
+
+// The tracks to find more like: spread along the album, so the radio is not only like its opening songs.
+export function pickSeeds(tracks, count = ALBUM_SEEDS) {
+  const keys = tracks.map(track => track?.ratingKey).filter(key => key != null);
+  if (keys.length <= count) return keys;
+  return Array.from({ length: count }, (_, i) => keys[Math.floor((i * keys.length) / count)]);
+}
+
+// `albumTracks` is the album at the start; later, when the radio tops itself up, only the seeds' keys are known.
+export async function gatherAlbumRadio({ fetchJson, albumTracks = [], seedKeys = null, artistKey = null, exclude = [], size = RADIO_SIZE, random = Math.random }) {
+  const seeds = seedKeys?.length ? seedKeys : pickSeeds(albumTracks);
+  const similarTracks = await Promise.all(seeds.map(key => fetchJson(`/api/library/similar-tracks/${key}`)
+    .then(items => (Array.isArray(items) ? items.filter(item => item?.type === 'track') : []))
+    .catch(() => [])));
+  const list = mixRadio({ artistTracks: albumTracks, similarTracks, random, size, exclude });
+  if (list.length >= size / 2 || artistKey == null) return list;
+  const more = await gatherRadio({ fetchJson, artistKey, exclude: [...exclude, ...list.map(track => track.ratingKey)], size: size - list.length, random });
+  return [...list, ...more];
+}

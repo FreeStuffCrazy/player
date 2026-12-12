@@ -456,7 +456,7 @@
     import { filterItems } from "/browse-filter.js";
     import { clearSavedMusic, MUSIC_SESSION_KEY } from "/saved-music.js";
     import { createQueue, saveQueue, readQueue, MAX_QUEUE, isResumable } from "/music-queue.js";
-    import { gatherRadio } from "/music-radio.js";
+    import { gatherRadio, gatherAlbumRadio, pickSeeds } from "/music-radio.js";
     import { LETTERS, letterIndex, targetIndex, LETTER_BAR_MIN_ITEMS } from "/letter-index.js";
     import { MUSIC_MESSAGE, fromFrame, cleanState, keepsMusicPlaying, clock as clockOf } from "/music-host.js";
     import { iconEl } from "/icons.js";
@@ -1729,6 +1729,19 @@
       } catch (err) { button.disabled = false; showLoadError(err); }
     }
 
+    // Album radio: the album's tracks, then ones that sound like them. The queue remembers which tracks to find more
+    // like (the first few it was made from), so the player can keep adding to it as it runs low.
+    async function startAlbumRadio(album, albumTracks, artistKey) {
+      const button = document.getElementById('detailRadio');
+      button.disabled = true;
+      try {
+        const seedKeys = pickSeeds(albumTracks);
+        const items = await gatherAlbumRadio({ fetchJson, albumTracks, seedKeys, artistKey });
+        if (!items.length) { showMessage('There is nothing to play for this album'); button.disabled = false; return; }
+        playQueue({ label: `${album.title} Radio`, items, radio: { seedKeys, artistKey } });
+      } catch (err) { button.disabled = false; showLoadError(err); }
+    }
+
     // An artist's most played tracks above its albums: the first few, with the rest behind Show More.
     // Tapping one plays them from that one on. Like the rows of similar artists, they are extra: if they
     // cannot be had, nothing is said and the page is as it was.
@@ -1926,6 +1939,11 @@
         const actions = tracks.length ? {
           play: () => playQueue({ label: season.title, items: tracks }),
           shuffle: () => playQueue({ label: season.title, items: tracks, shuffle: true }),
+          // Radio: this album's tracks, then tracks that sound like them. Only for an album, which has an artist.
+          ...(showItem?.type === 'artist' ? {
+            radioTitle: `Plays ${season.title} and tracks that sound like it`,
+            radio: () => startAlbumRadio(season, tracks, season.showRatingKey),
+          } : {}),
         } : null;
         if (showItem) {
           renderDetailHeader(showItem, { subtitle: season.title, poster: season.thumbnail, onBack, actions });

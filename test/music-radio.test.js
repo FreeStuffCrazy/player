@@ -72,3 +72,54 @@ test('gathering a radio reads the artist and its similar artists through the pag
   assert.equal(RADIO_SIZE, 40);
   assert.equal(RADIO_KEEP_PLAYED, 10);
 });
+
+import { gatherAlbumRadio, pickSeeds, ALBUM_SEEDS } from '../public/music-radio.js';
+
+const album = tracks('al', 10);
+const similarFor = lists => async url => {
+  const key = url.split('/').pop();
+  if (!(key in lists)) throw new Error('unavailable');
+  return lists[key];
+};
+
+test('seeds are spread along the album and never more than asked for', () => {
+  const seeds = pickSeeds(tracks('t', 10));
+  assert.equal(seeds.length, ALBUM_SEEDS);
+  assert.deepEqual(seeds, ['t1', 't3', 't5', 't7', 't9']);
+  assert.deepEqual(pickSeeds(tracks('t', 3)), ['t1', 't2', 't3']);
+  assert.deepEqual(pickSeeds([]), []);
+});
+
+test('an album radio begins with an album track and carries on with tracks that sound like it', async () => {
+  const fetchJson = similarFor({ al1: tracks('x', 20), al3: tracks('y', 20), al5: tracks('z', 20), al7: [], al9: tracks('w', 20) });
+  const list = await gatherAlbumRadio({ fetchJson, albumTracks: album, random: fixed() });
+  assert.ok(list[0].ratingKey.startsWith('al'), 'the first is from the album');
+  for (const prefix of ['x', 'y', 'z', 'w']) assert.ok(list.some(track => track.ratingKey.startsWith(prefix)), `${prefix}: some tracks that sound like it`);
+  assert.equal(new Set(list.map(track => track.ratingKey)).size, list.length, 'each track once');
+});
+
+test('later, an album radio is made from the seeds alone and leaves out what is already queued', async () => {
+  const fetchJson = similarFor({ al1: tracks('x', 10), al5: tracks('y', 10) });
+  const list = await gatherAlbumRadio({ fetchJson, seedKeys: ['al1', 'al5'], exclude: ['x1', 'x2', 'y1'], random: fixed() });
+  assert.ok(list.length > 0);
+  assert.ok(!list.some(track => ['x1', 'x2', 'y1'].includes(track.ratingKey)));
+  assert.ok(!list.some(track => track.ratingKey.startsWith('al')), 'no album tracks without the album');
+});
+
+test('a source with nothing that sounds alike falls back to the artist\'s radio', async () => {
+  const fetchJson = async url => {
+    if (url.startsWith('/api/library/similar-tracks/')) return [];
+    if (url === '/api/library/show/ar1/episodes') return tracks('own', 30);
+    if (url === '/api/library/similar/ar1') return { sections: [] };
+    return [];
+  };
+  const list = await gatherAlbumRadio({ fetchJson, albumTracks: album, artistKey: 'ar1', random: fixed() });
+  assert.ok(list.some(track => track.ratingKey.startsWith('al')));
+  assert.ok(list.some(track => track.ratingKey.startsWith('own')), 'the artist fills the rest');
+  assert.equal(new Set(list.map(track => track.ratingKey)).size, list.length);
+});
+
+test('without an artist to fall back on, the album alone is still a queue', async () => {
+  const list = await gatherAlbumRadio({ fetchJson: async () => [], albumTracks: album, random: fixed() });
+  assert.equal(list.length, album.length);
+});

@@ -603,7 +603,7 @@
     import { pickAudio, readAudioLanguage, writeAudioLanguage } from '/audio-preference.js';
     import { hydrateIcons, iconEl, iconSvg } from '/icons.js';
     import { readQueue, saveQueue, createQueue, positionOf, withIndex, visibleWindow, shuffleQueue, unshuffleQueue, nextPosition, nextRepeat, rollRadio, queueWindow, wrapsReshuffled, reshuffledForRepeat } from '/music-queue.js';
-    import { gatherRadio, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
+    import { gatherRadio, gatherAlbumRadio, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
     import { activeLine } from '/lyrics-view.js';
     import { MUSIC_MESSAGE, fromParent, cleanCommand } from '/music-host.js';
     import { CENTERED, normalizePicture, readPicture, savePicture } from '/picture-layout.js';
@@ -1697,13 +1697,17 @@
             return response.json();
           };
           try {
-            const artistKey = queueData.radio.artistKey;
+            const { artistKey, seedKeys } = queueData.radio;
+            // An album radio finds more like the album's tracks; an artist radio, more by the artist and artists like it.
+            const gather = (exclude) => (seedKeys?.length
+              ? gatherAlbumRadio({ fetchJson: getJson, seedKeys, artistKey, exclude, size: RADIO_SIZE })
+              : gatherRadio({ fetchJson: getJson, artistKey, exclude, size: RADIO_SIZE }));
             const have = [...queueData.items, ...radioPool].map((track) => track.ratingKey);
-            let more = await gatherRadio({ fetchJson: getJson, artistKey, exclude: have, size: RADIO_SIZE });
+            let more = await gather(have);
             radioPoolRepeats = false;
             if (!more.length) {
               radioPoolRepeats = true;
-              more = await gatherRadio({ fetchJson: getJson, artistKey, exclude: queueData.items.slice(-15).map((track) => track.ratingKey), size: RADIO_SIZE });
+              more = await gather(queueData.items.slice(-15).map((track) => track.ratingKey));
             }
             radioPool = [...radioPool, ...more];
             rollRadioWindow({ refill: false });
