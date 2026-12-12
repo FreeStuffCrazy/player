@@ -104,6 +104,27 @@ export function createBackoff({ now = Date.now, ms = 30000 } = {}) {
   return { active: () => now() < until, hit: () => { until = now() + ms; }, clear: () => { until = 0; } };
 }
 
+// The step the player takes to top a radio up, kept out of the page so it can be tested: it remembers what the radio
+// has queued, asks for more (leaving those out), tries again allowing repeats when a small library has run dry, and
+// leaves a radio that found nothing alone for a while. `force` skips that wait: the end of the queue has no
+// other way to get more, so it always asks.
+export function createRadioFeeder({ fetchJson, size = RADIO_SIZE, backoff = createBackoff(), seen = new Set(), random = Math.random }) {
+  return {
+    remember(keys) { rememberKeys(seen, keys); },
+    // Resolves { tracks, repeats }, or null when it is waiting. `queued`: keys in the queue and waiting to join it;
+    // `recent`: the keys just played, the only ones left out when repeats are allowed.
+    async more(radio, { queued = [], recent = [], force = false } = {}) {
+      if (!force && backoff.active()) return null;
+      const gather = exclude => gatherMore({ radio, fetchJson, exclude, size, random });
+      let tracks = await gather([...seen, ...queued]);
+      let repeats = false;
+      if (!tracks.length) { repeats = true; tracks = await gather(recent); }
+      if (tracks.length) backoff.clear(); else backoff.hit();
+      return { tracks, repeats };
+    },
+  };
+}
+
 // The tracks a radio has queued, remembered after they leave the window, so a top-up does not queue them again.
 // The oldest are forgotten past `cap`.
 export const RADIO_REMEMBER = 300;

@@ -212,3 +212,68 @@ test('tracks that left the window are not queued again by a later top-up', async
   const list = await gatherAlbumRadio({ fetchJson, seedKeys: ['al1'], exclude: [...seen], random: fixed() });
   assert.ok(list.length > 0 && list.every(track => !['x1', 'x2', 'x3'].includes(track.ratingKey)));
 });
+
+import { createRadioFeeder } from '../public/music-radio.js';
+
+const seedLists = (lists) => { const urls = []; const fetchJson = async url => { urls.push(url); const key = url.split('/').pop(); return url.includes('similar-tracks') ? (lists[key] ?? []) : []; }; fetchJson.urls = urls; return fetchJson; };
+const artistAsked = fetchJson => fetchJson.urls.some(url => url.includes('/show/ar1') || url.includes('/similar/ar1'));
+const distinct = (prefix, n) => tracks(prefix, n);
+
+test('the artist is asked when fewer than MIN_SIMILAR tracks that sound alike came back, and not at MIN_SIMILAR', async () => {
+  assert.equal(MIN_SIMILAR, 10);
+  const run = async (counts) => {
+    const lists = {}; counts.forEach((n, i) => { lists[`s${i + 1}`] = distinct(`p${i}_`, n); });
+    const fetchJson = seedLists(lists);
+    await gatherAlbumRadio({ fetchJson, seedKeys: ['s1', 's2', 's3', 's4', 's5'], artistKey: 'ar1', random: fixed() });
+    return artistAsked(fetchJson);
+  };
+  assert.equal(await run([2, 2, 2, 2, 2]), false, 'ten that sound alike are enough');
+  assert.equal(await run([3, 2, 2, 2, 1]), false, 'ten again, spread differently');
+  assert.equal(await run([2, 2, 2, 2, 1]), true, 'nine are not');
+  assert.equal(await run([1, 1, 1, 1, 1]), true, 'one from each seed is not');
+  assert.equal(await run([40, 40, 40, 40, 40]), false, 'plenty of them');
+});
+
+test('a radio feeder asks for more, leaving out what is queued, waiting, or was queued before', async () => {
+  // Four candidates, all of which a seed would give: only the one neither remembered nor queued can come back.
+  const fetchJson = seedLists({ s1: distinct('x', 4) });
+  const feeder = createRadioFeeder({ fetchJson, random: fixed() });
+  feeder.remember(['x1', 'x2']);
+  const got = await feeder.more({ seedKeys: ['s1'] }, { queued: ['x3'], recent: [] });
+  assert.equal(got.repeats, false);
+  assert.deepEqual(got.tracks.map(track => track.ratingKey), ['x4'], 'not what it remembered, nor what is queued');
+});
+
+test('a radio feeder that finds nothing waits, then asks again; the end of the queue never waits', async () => {
+  let time = 0;
+  const fetchJson = seedLists({});
+  const feeder = createRadioFeeder({ fetchJson, backoff: createBackoff({ now: () => time, ms: 30000 }), random: fixed() });
+  const radio = { seedKeys: ['s1'] };
+  const first = await feeder.more(radio, {});
+  assert.deepEqual(first.tracks, []);
+  const asked = fetchJson.urls.length;
+  assert.ok(asked >= 2, 'it tried twice (the second allowing repeats)');
+  assert.equal(await feeder.more(radio, {}), null, 'while waiting it does not ask');
+  assert.equal(fetchJson.urls.length, asked, 'and makes no requests');
+  const forced = await feeder.more(radio, { force: true });
+  assert.deepEqual(forced.tracks, []);
+  assert.ok(fetchJson.urls.length > asked, 'the end of the queue asks anyway');
+  time += 30001;
+  assert.notEqual(await feeder.more(radio, {}), null, 'after the wait it asks again');
+});
+
+test('a radio feeder that found something is not made to wait', async () => {
+  let time = 0;
+  const fetchJson = seedLists({ s1: distinct('x', 5) });
+  const feeder = createRadioFeeder({ fetchJson, backoff: createBackoff({ now: () => time, ms: 30000 }), random: fixed() });
+  assert.ok((await feeder.more({ seedKeys: ['s1'] }, {})).tracks.length > 0);
+  assert.notEqual(await feeder.more({ seedKeys: ['s1'] }, {}), null);
+});
+
+test('a small library that has run dry repeats tracks, leaving out only the ones just played', async () => {
+  const fetchJson = seedLists({ s1: distinct('x', 3) });
+  const feeder = createRadioFeeder({ fetchJson, random: fixed() });
+  const got = await feeder.more({ seedKeys: ['s1'] }, { queued: ['x1', 'x2', 'x3'], recent: ['x1'] });
+  assert.equal(got.repeats, true);
+  assert.deepEqual(got.tracks.map(track => track.ratingKey).sort(), ['x2', 'x3']);
+});
