@@ -258,3 +258,24 @@ test('a saved album radio reads back with its seeds', () => {
   saveQueue(storage, queue);
   assert.deepEqual(readQueue(storage, queue.id).radio, { seedKeys: ['5'], artistKey: '9' });
 });
+
+test('a stored queue with a damaged radio field reads back with only what is valid', () => {
+  const store = (radio) => {
+    const storage = memory();
+    const queue = createQueue({ items: [{ ratingKey: '1', title: 'a' }] });
+    storage.setItem('freeStuffCrazyPlayer.queue', JSON.stringify({ ...queue, radio }));
+    return readQueue(storage, queue.id)?.radio;
+  };
+  // (the storage key is read from saveQueue's own behavior below, so this only runs if it matches)
+  const probe = memory(); saveQueue(probe, createQueue({ items: [{ ratingKey: '1', title: 'a' }] }));
+  assert.ok(probe.getItem('freeStuffCrazyPlayer.queue'), 'the test writes where saveQueue does');
+  assert.equal(store({ seedKeys: 'abc' }), null, 'seeds that are not a list');
+  assert.equal(store('x'), null, 'a radio that is not an object');
+  assert.deepEqual(store({ artistKey: '5' }), { artistKey: '5' }, 'a queue saved before album radio reads as it did');
+  assert.deepEqual(store({ seedKeys: Array.from({ length: 12 }, (_, i) => String(i + 1)) }).seedKeys.length, 8, 'at most 8 seeds');
+  assert.deepEqual(store({ seedKeys: ['1', '../x', { a: 1 }, null, '2'] }), { seedKeys: ['1', '2'] }, 'only well-formed keys');
+  const hostile = JSON.parse('{"seedKeys":["1"],"__proto__":{"polluted":true},"artistKey":"9","constructor":"x"}');
+  const kept = store(hostile);
+  assert.deepEqual(Object.keys(kept).sort(), ['artistKey', 'seedKeys']);
+  assert.equal({}.polluted, undefined, 'nothing is added to every object');
+});

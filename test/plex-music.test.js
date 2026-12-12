@@ -436,8 +436,8 @@ test('an artist radio keeps going: the queue remembers its artist and the player
   assert.match(browse, /playQueue\(\{ label: `\$\{artist\.title\} Radio`, items, radio: \{ artistKey \} \}\)/, 'the radio queue is told its artist');
   assert.match(player, /changeQueue\(withIndex\(queueData, plan\.pos\)\);\n\s+rollRadioWindow\(\);/, 'the window rolls along each time the track changes');
   assert.match(player, /if \(nextPlan\) nextPlan\.pos -= dropped;/, 'the track opened ahead keeps its place when the front is dropped');
-  assert.match(player, /if \(queueData\.radio\) extendRadio\(\)\.then\(\(added\) => \{ if \(added\) goNext\(\{ auto \}\); \}\)/, 'and at the very end, it gets more and carries on');
-  assert.match(player, /const have = \[\.\.\.queueData\.items, \.\.\.radioPool\]\.map\(\(track\) => track\.ratingKey\);/, 'not repeating what is queued');
+  assert.match(player, /if \(queueData\.radio\) \{\n\s+extendRadio\(\)\.then\(\(added\) => \{\n\s+if \(added\) goNext\(\{ auto \}\);\n\s+else if \(!auto\) showBanner\(/, 'and at the very end, it gets more and carries on, or says there is no more');
+  assert.match(player, /const have = \[\.\.\.radioSeen, \.\.\.queueData\.items\.map\(\(track\) => track\.ratingKey\), \.\.\.radioPool\.map\(\(track\) => track\.ratingKey\)\];/, 'not repeating what is queued, or what was queued and has left the window');
   assert.match(player, /nextPosition\(withIndex\(queueData, queueIndex\)\) === null && !queueData\.radio/, 'Next is never greyed out on a radio');
 });
 

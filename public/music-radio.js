@@ -73,12 +73,42 @@ export function pickSeeds(tracks, count = ALBUM_SEEDS) {
 
 // `albumTracks` is the album at the start; later, when the radio tops itself up, only the seeds' keys are known.
 export async function gatherAlbumRadio({ fetchJson, albumTracks = [], seedKeys = null, artistKey = null, exclude = [], size = RADIO_SIZE, random = Math.random }) {
-  const seeds = seedKeys?.length ? seedKeys : pickSeeds(albumTracks);
+  const seeds = (seedKeys?.length ? seedKeys : pickSeeds(albumTracks)).slice(0, ALBUM_SEEDS);
   const similarTracks = await Promise.all(seeds.map(key => fetchJson(`/api/library/similar-tracks/${key}`)
     .then(items => (Array.isArray(items) ? items.filter(item => item?.type === 'track') : []))
     .catch(() => [])));
   const list = mixRadio({ artistTracks: albumTracks, similarTracks, random, size, exclude });
-  if (list.length >= size / 2 || artistKey == null) return list;
+  // Only when little that sounds alike came back is the artist asked too (that is another dozen requests).
+  const own = new Set(albumTracks.map(track => String(track.ratingKey)));
+  const fromSimilar = list.filter(track => !own.has(String(track.ratingKey))).length;
+  if (fromSimilar >= MIN_SIMILAR || artistKey == null) return list;
   const more = await gatherRadio({ fetchJson, artistKey, exclude: [...exclude, ...list.map(track => track.ratingKey)], size: size - list.length, random });
   return [...list, ...more];
+}
+
+// How many tracks that sound alike make an album radio enough on their own, without the artist's radio.
+export const MIN_SIMILAR = 10;
+
+// More tracks for a radio that is running (or starting), whichever kind it is: an album radio finds more like its
+// seed tracks, an artist radio more by the artist and artists like it.
+export function gatherMore({ radio, fetchJson, exclude = [], size = RADIO_SIZE, random = Math.random }) {
+  return radio?.seedKeys?.length
+    ? gatherAlbumRadio({ fetchJson, seedKeys: radio.seedKeys, artistKey: radio.artistKey ?? null, exclude, size, random })
+    : gatherRadio({ fetchJson, artistKey: radio?.artistKey, exclude, size, random });
+}
+
+// A radio that came back with nothing leaves it alone for a while, so skipping through tracks does not ask again
+// (a dozen requests or more) every time.
+export function createBackoff({ now = Date.now, ms = 30000 } = {}) {
+  let until = 0;
+  return { active: () => now() < until, hit: () => { until = now() + ms; }, clear: () => { until = 0; } };
+}
+
+// The tracks a radio has queued, remembered after they leave the window, so a top-up does not queue them again.
+// The oldest are forgotten past `cap`.
+export const RADIO_REMEMBER = 300;
+export function rememberKeys(seen, keys, cap = RADIO_REMEMBER) {
+  for (const key of keys) { seen.delete(String(key)); seen.add(String(key)); }
+  for (const old of seen) { if (seen.size <= cap) break; seen.delete(old); }
+  return seen;
 }

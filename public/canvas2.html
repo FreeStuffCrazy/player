@@ -603,7 +603,7 @@
     import { pickAudio, readAudioLanguage, writeAudioLanguage } from '/audio-preference.js';
     import { hydrateIcons, iconEl, iconSvg } from '/icons.js';
     import { readQueue, saveQueue, createQueue, positionOf, withIndex, visibleWindow, shuffleQueue, unshuffleQueue, nextPosition, nextRepeat, rollRadio, queueWindow, wrapsReshuffled, reshuffledForRepeat } from '/music-queue.js';
-    import { gatherRadio, gatherAlbumRadio, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
+    import { gatherMore, createBackoff, rememberKeys, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
     import { activeLine } from '/lyrics-view.js';
     import { MUSIC_MESSAGE, fromParent, cleanCommand } from '/music-host.js';
     import { CENTERED, normalizePicture, readPicture, savePicture } from '/picture-layout.js';
@@ -1664,7 +1664,12 @@
           return;
         }
         // A radio does not end: at the end of what it had, it gets more and carries on.
-        if (queueData.radio) extendRadio().then((added) => { if (added) goNext({ auto }); });
+        if (queueData.radio) {
+          extendRadio().then((added) => {
+            if (added) goNext({ auto });
+            else if (!auto) showBanner('No more tracks for this radio right now');
+          });
+        }
       }
 
       // A radio keeps going as a window that rolls along: it holds RADIO_SIZE tracks, the last RADIO_KEEP_PLAYED played
@@ -1673,8 +1678,12 @@
       let radioPool = [];
       let radioPoolRepeats = false; // a small library has run out of new tracks, so the pool may hold ones queued before
       let radioExtending = null;
+      let radioBackoffTimer = null; // a top-up that found nothing is not tried again for a while (made when first needed)
+      const radioBackoff = () => (radioBackoffTimer ??= createBackoff());
+      const radioSeen = new Set(); // what this radio has queued, even after it left the window, so it is not queued again
       function rollRadioWindow({ refill = true } = {}) {
         if (!queueData?.radio) return;
+        rememberKeys(radioSeen, queueData.items.map((track) => track.ratingKey));
         const current = withIndex(queueData, queueIndex);
         const next = rollRadio(current, radioPool, { size: RADIO_SIZE, keepPlayed: RADIO_KEEP_PLAYED, allowRepeats: radioPoolRepeats });
         if (next !== current) {
@@ -1689,7 +1698,7 @@
       }
       // Gets more tracks for the radio, and resolves true when there is now a track after the current one.
       function extendRadio() {
-        if (!queueData?.radio) return Promise.resolve(false);
+        if (!queueData?.radio || radioBackoff().active()) return Promise.resolve(false);
         radioExtending ??= (async () => {
           const getJson = async (url) => {
             const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
@@ -1697,18 +1706,16 @@
             return response.json();
           };
           try {
-            const { artistKey, seedKeys } = queueData.radio;
             // An album radio finds more like the album's tracks; an artist radio, more by the artist and artists like it.
-            const gather = (exclude) => (seedKeys?.length
-              ? gatherAlbumRadio({ fetchJson: getJson, seedKeys, artistKey, exclude, size: RADIO_SIZE })
-              : gatherRadio({ fetchJson: getJson, artistKey, exclude, size: RADIO_SIZE }));
-            const have = [...queueData.items, ...radioPool].map((track) => track.ratingKey);
+            const gather = (exclude) => gatherMore({ radio: queueData.radio, fetchJson: getJson, exclude, size: RADIO_SIZE });
+            const have = [...radioSeen, ...queueData.items.map((track) => track.ratingKey), ...radioPool.map((track) => track.ratingKey)];
             let more = await gather(have);
             radioPoolRepeats = false;
             if (!more.length) {
               radioPoolRepeats = true;
               more = await gather(queueData.items.slice(-15).map((track) => track.ratingKey));
             }
+            if (more.length) radioBackoff().clear(); else radioBackoff().hit();
             radioPool = [...radioPool, ...more];
             rollRadioWindow({ refill: false });
             return queueIndex < queue.length - 1;

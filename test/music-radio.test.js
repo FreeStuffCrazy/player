@@ -137,3 +137,78 @@ test('tracks an artist has beyond the share taken are still free for the similar
   assert.ok(list.length > OWN_TRACKS + 1, 'the artist\'s leftover tracks can come from a similar list');
   assert.equal(new Set(list.map(track => track.ratingKey)).size, list.length);
 });
+
+import { gatherMore, createBackoff, rememberKeys, MIN_SIMILAR, RADIO_REMEMBER } from '../public/music-radio.js';
+
+const counting = (answer) => { const urls = []; const fetchJson = async url => { urls.push(url); return answer(url); }; fetchJson.urls = urls; return fetchJson; };
+
+test('a seed that fails, and replies that are not lists of tracks, are left out without breaking the radio', async () => {
+  const fetchJson = async url => {
+    const key = url.split('/').pop();
+    if (key === 'al1') throw new Error('unavailable');
+    if (key === 'al3') return null;
+    if (key === 'al5') return { not: 'a list' };
+    if (key === 'al7') return [{ ratingKey: 'm1', type: 'movie' }, null, { type: 'track' }, { ratingKey: 'ok1', type: 'track' }];
+    return [];
+  };
+  const list = await gatherAlbumRadio({ fetchJson, albumTracks: album, random: fixed() });
+  assert.ok(list.some(track => track.ratingKey === 'ok1'), 'the good track from a mixed reply is kept');
+  assert.ok(!list.some(track => track.ratingKey === 'm1' || track.ratingKey == null), 'movies and keyless items are not');
+  assert.ok(list.some(track => track.ratingKey.startsWith('al')), 'the album is still there');
+});
+
+test('with enough that sounds alike, the artist is not asked at all', async () => {
+  const fetchJson = counting(url => (url.startsWith('/api/library/similar-tracks/') ? tracks('x', 30) : []));
+  const list = await gatherAlbumRadio({ fetchJson, albumTracks: album, artistKey: 'ar1', random: fixed() });
+  assert.ok(list.filter(track => track.ratingKey.startsWith('x')).length >= MIN_SIMILAR);
+  assert.ok(!fetchJson.urls.some(url => url.includes('/show/ar1') || url.includes('/similar/ar1')), 'no artist radio requests');
+});
+
+test('a top-up asks for at most the usual number of seeds, however many are stored', async () => {
+  const fetchJson = counting(() => []);
+  await gatherAlbumRadio({ fetchJson, seedKeys: ['1', '2', '3', '4', '5', '6', '7', '8'], random: fixed() });
+  assert.equal(fetchJson.urls.filter(url => url.startsWith('/api/library/similar-tracks/')).length, ALBUM_SEEDS);
+});
+
+test('gatherMore asks like the radio it is for: seeds for an album radio, the artist for an artist radio', async () => {
+  const album = counting(() => []);
+  await gatherMore({ radio: { seedKeys: ['5'], artistKey: 'ar1' }, fetchJson: album, random: fixed() });
+  assert.ok(album.urls.includes('/api/library/similar-tracks/5'));
+  const artist = counting(url => (url === '/api/library/show/ar1/episodes' ? tracks('own', 5) : []));
+  const list = await gatherMore({ radio: { artistKey: 'ar1' }, fetchJson: artist, random: fixed() });
+  assert.ok(artist.urls.includes('/api/library/show/ar1/episodes'));
+  assert.ok(!artist.urls.some(url => url.includes('similar-tracks')), 'an artist radio does not ask for similar tracks');
+  assert.ok(list.length > 0);
+  assert.deepEqual(await gatherMore({ radio: { seedKeys: ['5'] }, fetchJson: async () => [], random: fixed() }), [], 'an album radio with no artist and nothing similar has nothing to add');
+});
+
+test('a radio that found nothing is left alone for a while, then asked again', () => {
+  let time = 1000;
+  const backoff = createBackoff({ now: () => time, ms: 30000 });
+  assert.equal(backoff.active(), false);
+  backoff.hit();
+  assert.equal(backoff.active(), true);
+  time += 29999;
+  assert.equal(backoff.active(), true);
+  time += 2;
+  assert.equal(backoff.active(), false, 'after the wait it asks again');
+  backoff.hit(); backoff.clear();
+  assert.equal(backoff.active(), false, 'finding something ends the wait');
+});
+
+test('a radio remembers what it queued, oldest forgotten first, so a top-up does not queue it again', () => {
+  const seen = new Set();
+  rememberKeys(seen, [1, 2, 3], 5);
+  rememberKeys(seen, ['4', '5', '6', '7'], 5);
+  assert.deepEqual([...seen], ['3', '4', '5', '6', '7']);
+  rememberKeys(seen, ['3'], 5);
+  assert.deepEqual([...seen], ['4', '5', '6', '7', '3'], 'seeing a track again makes it the newest');
+  assert.equal(RADIO_REMEMBER, 300);
+});
+
+test('tracks that left the window are not queued again by a later top-up', async () => {
+  const seen = rememberKeys(new Set(), ['x1', 'x2', 'x3']);
+  const fetchJson = similarFor({ al1: tracks('x', 12) });
+  const list = await gatherAlbumRadio({ fetchJson, seedKeys: ['al1'], exclude: [...seen], random: fixed() });
+  assert.ok(list.length > 0 && list.every(track => !['x1', 'x2', 'x3'].includes(track.ratingKey)));
+});
