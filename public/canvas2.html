@@ -603,7 +603,7 @@
     import { pickAudio, readAudioLanguage, writeAudioLanguage } from '/audio-preference.js';
     import { hydrateIcons, iconEl, iconSvg } from '/icons.js';
     import { readQueue, saveQueue, createQueue, positionOf, withIndex, visibleWindow, shuffleQueue, unshuffleQueue, nextPosition, nextRepeat, rollRadio, queueWindow, wrapsReshuffled, reshuffledForRepeat } from '/music-queue.js';
-    import { gatherRadio, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
+    import { createRadioFeeder, RADIO_SIZE, RADIO_KEEP_PLAYED } from '/music-radio.js';
     import { activeLine } from '/lyrics-view.js';
     import { MUSIC_MESSAGE, fromParent, cleanCommand } from '/music-host.js';
     import { CENTERED, normalizePicture, readPicture, savePicture } from '/picture-layout.js';
@@ -1664,7 +1664,12 @@
           return;
         }
         // A radio does not end: at the end of what it had, it gets more and carries on.
-        if (queueData.radio) extendRadio().then((added) => { if (added) goNext({ auto }); });
+        if (queueData.radio) {
+          extendRadio({ force: true }).then((added) => {
+            if (added) goNext({ auto });
+            else if (!auto) showBanner('No more tracks for this radio right now');
+          });
+        }
       }
 
       // A radio keeps going as a window that rolls along: it holds RADIO_SIZE tracks, the last RADIO_KEEP_PLAYED played
@@ -1673,8 +1678,18 @@
       let radioPool = [];
       let radioPoolRepeats = false; // a small library has run out of new tracks, so the pool may hold ones queued before
       let radioExtending = null;
+      // Tops the radio up: remembers what it queued (even after it left the window), leaves out what is queued, and
+      // does not ask again for a while after finding nothing. Made when first needed.
+      const radioJson = async (url) => {
+        const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        if (!response.ok) throw new Error('unavailable');
+        return response.json();
+      };
+      let radioFeederState = null;
+      const radioFeeder = () => (radioFeederState ??= createRadioFeeder({ fetchJson: radioJson, size: RADIO_SIZE }));
       function rollRadioWindow({ refill = true } = {}) {
         if (!queueData?.radio) return;
+        radioFeeder().remember(queueData.items.map((track) => track.ratingKey));
         const current = withIndex(queueData, queueIndex);
         const next = rollRadio(current, radioPool, { size: RADIO_SIZE, keepPlayed: RADIO_KEEP_PLAYED, allowRepeats: radioPoolRepeats });
         if (next !== current) {
@@ -1687,25 +1702,21 @@
         }
         if (refill && queueData.items.length < RADIO_SIZE && !radioPool.length) void extendRadio();
       }
-      // Gets more tracks for the radio, and resolves true when there is now a track after the current one.
-      function extendRadio() {
+      // Gets more tracks for the radio, and resolves true when there is now a track after the current one. The
+      // refill while tracks are still playing waits after finding nothing; the end of the queue (`force`) always asks.
+      function extendRadio({ force = false } = {}) {
         if (!queueData?.radio) return Promise.resolve(false);
         radioExtending ??= (async () => {
-          const getJson = async (url) => {
-            const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-            if (!response.ok) throw new Error('unavailable');
-            return response.json();
-          };
           try {
-            const artistKey = queueData.radio.artistKey;
-            const have = [...queueData.items, ...radioPool].map((track) => track.ratingKey);
-            let more = await gatherRadio({ fetchJson: getJson, artistKey, exclude: have, size: RADIO_SIZE });
-            radioPoolRepeats = false;
-            if (!more.length) {
-              radioPoolRepeats = true;
-              more = await gatherRadio({ fetchJson: getJson, artistKey, exclude: queueData.items.slice(-15).map((track) => track.ratingKey), size: RADIO_SIZE });
-            }
-            radioPool = [...radioPool, ...more];
+            const keyOf = (track) => track.ratingKey;
+            const got = await radioFeeder().more(queueData.radio, {
+              queued: [...queueData.items.map(keyOf), ...radioPool.map(keyOf)],
+              recent: queueData.items.slice(-15).map(keyOf),
+              force,
+            });
+            if (!got) return false;
+            radioPoolRepeats = got.repeats;
+            radioPool = [...radioPool, ...got.tracks];
             rollRadioWindow({ refill: false });
             return queueIndex < queue.length - 1;
           } catch { return false; } finally { radioExtending = null; }

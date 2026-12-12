@@ -41,11 +41,24 @@ export function createQueue({ label = '', items, start = 0, shuffle = false, rep
   const ordered = shuffle ? shuffled(tracks, random) : tracks;
   const index = shuffle ? 0 : Math.min(Math.max(0, start), Math.max(0, ordered.length - 1));
   // A radio carries what it is made from, so the player can add to it when it runs low.
-  const radioArtist = radio && validArtistKey(radio.artistKey) ? { artistKey: String(radio.artistKey) } : null;
-  return { id, label: String(label).slice(0, 120), items: ordered, index, shuffled: !!shuffle, repeat: REPEAT_MODES.includes(repeat) ? repeat : 'off', radio: radioArtist };
+  return { id, label: String(label).slice(0, 120), items: ordered, index, shuffled: !!shuffle, repeat: REPEAT_MODES.includes(repeat) ? repeat : 'off', radio: radioOf(radio) };
 }
 
 const validArtistKey = key => (typeof key === 'string' || typeof key === 'number') && /^[A-Za-z0-9-]{1,64}$/.test(String(key));
+
+// What a radio is made from: an artist (artist radio), and for an album radio the keys of the tracks to find
+// more like (`seedKeys`) with the album's artist to fall back on. Anything else about it is dropped.
+const MAX_SEEDS = 8;
+function radioOf(radio) {
+  if (!radio || typeof radio !== 'object') return null;
+  const result = {};
+  if (validArtistKey(radio.artistKey)) result.artistKey = String(radio.artistKey);
+  if (Array.isArray(radio.seedKeys)) {
+    const seeds = radio.seedKeys.filter(validArtistKey).slice(0, MAX_SEEDS).map(String);
+    if (seeds.length) result.seedKeys = seeds;
+  }
+  return result.artistKey || result.seedKeys ? result : null;
+}
 
 // Repeat: nothing, the whole queue, or the one track.
 export const REPEAT_MODES = ['off', 'all', 'one'];
@@ -103,7 +116,7 @@ export function readQueue(storage, id) {
     if (!queue || queue.id !== id || !Array.isArray(queue.items) || !Number.isInteger(queue.index)) return null;
     if (!queue.items.every(item => item && typeof item.ratingKey === 'string')) return null;
     if (!REPEAT_MODES.includes(queue.repeat)) queue.repeat = 'off';
-    if (!(queue.radio && validArtistKey(queue.radio.artistKey))) queue.radio = null;
+    queue.radio = radioOf(queue.radio);
     return queue;
   } catch { return null; }
 }

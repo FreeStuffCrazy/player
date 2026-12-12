@@ -242,3 +242,44 @@ test('a queue remembers which of its entries are videos, so a playlist can hold 
   assert.deepEqual(queue.items.map(item => item.video), [undefined, true, true]);
   assert.equal('video' in queue.items[0], false, 'a track carries no flag');
 });
+
+test('an album radio queue remembers the tracks to find more like, and keeps only valid keys', () => {
+  const items = [{ ratingKey: '1', title: 'a' }, { ratingKey: '2', title: 'b' }];
+  const queue = createQueue({ items, radio: { seedKeys: ['5', '6', 'bad key!', 7], artistKey: '9', extra: 'x' } });
+  assert.deepEqual(queue.radio, { artistKey: '9', seedKeys: ['5', '6', '7'] });
+  assert.deepEqual(createQueue({ items, radio: { artistKey: '9' } }).radio, { artistKey: '9' });
+  assert.equal(createQueue({ items, radio: { seedKeys: ['bad key!'] } }).radio, null);
+  assert.equal(createQueue({ items, radio: { artistKey: '../x' } }).radio, null);
+});
+
+test('a saved album radio reads back with its seeds', () => {
+  const storage = memory();
+  const queue = createQueue({ items: [{ ratingKey: '1', title: 'a' }], radio: { seedKeys: ['5'], artistKey: '9' } });
+  saveQueue(storage, queue);
+  assert.deepEqual(readQueue(storage, queue.id).radio, { seedKeys: ['5'], artistKey: '9' });
+});
+
+test('a stored queue with a damaged radio field reads back with only what is valid', () => {
+  // Whatever key saveQueue writes under is the one the queue is read from, so the test does not name it.
+  const data = new Map();
+  const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) };
+  const queue = createQueue({ items: [{ ratingKey: '1', title: 'a' }] });
+  saveQueue(storage, queue);
+  assert.equal(data.size, 1, 'saveQueue writes one entry');
+  const [key] = data.keys();
+  const store = (radio) => {
+    storage.setItem(key, JSON.stringify({ ...queue, radio }));
+    const read = readQueue(storage, queue.id);
+    assert.notEqual(read, null, 'the queue itself still reads back');
+    return read.radio;
+  };
+  assert.strictEqual(store({ seedKeys: 'abc' }), null, 'seeds that are not a list');
+  assert.strictEqual(store('x'), null, 'a radio that is not an object');
+  assert.deepStrictEqual(store({ artistKey: '5' }), { artistKey: '5' }, 'a queue saved before album radio reads as it did');
+  assert.strictEqual(store({ seedKeys: Array.from({ length: 12 }, (_, i) => String(i + 1)) }).seedKeys.length, 8, 'at most 8 seeds');
+  assert.deepStrictEqual(store({ seedKeys: ['1', '../x', { a: 1 }, null, '2'] }), { seedKeys: ['1', '2'] }, 'only well-formed keys');
+  const hostile = JSON.parse('{"seedKeys":["1"],"__proto__":{"polluted":true},"artistKey":"9","constructor":"x"}');
+  const kept = store(hostile);
+  assert.deepStrictEqual(Object.keys(kept).sort(), ['artistKey', 'seedKeys']);
+  assert.strictEqual({}.polluted, undefined, 'nothing is added to every object');
+});
