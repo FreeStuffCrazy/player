@@ -184,6 +184,8 @@
   "public/screen-id.js",
   "page-logo.js",
   "xml-entities.js",
+  "pipe-upstream.js",
+  "test/pipe-upstream.test.js",
   "test/page-logo.test.js",
   "test/xml-entities.test.js",
   "public/view-guard.js",

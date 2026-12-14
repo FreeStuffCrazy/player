@@ -26,6 +26,7 @@ import { createSubtitleLoads } from './subtitle-loads.js';
 import { createPublicAccountIds } from './account-ids.js';
 import { safeReturnPath } from './public/safe-navigation.js';
 import { screenFor, owner } from './screen-id.js';
+import { pipeUpstream as pipeUpstreamBody } from './pipe-upstream.js';
 
 const ITEM_KEY = process.env.ITEM_KEY;
 const PORT = process.env.PORT || 3000;
@@ -40,17 +41,7 @@ function sendUpstreamFailure(res, err) {
 
 // Handle asynchronous errors on both streams so disconnects and upstream timeouts
 // do not terminate the process.
-function pipeUpstream(upstream, res) {
-  const stream = Readable.fromWeb(upstream.body);
-  stream.on('error', (err) => {
-    console.error(`Upstream stream error: ${safeError(err)}`);
-    if (!res.headersSent) res.status(502).end();
-    else res.destroy();
-  });
-  res.on('error', () => stream.destroy());
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
-}
+const pipeUpstream = (upstream, res) => pipeUpstreamBody(upstream, res, safeError);
 
 // Plugins execute trusted server code and are loaded only when explicitly
 // configured. Failure to load a configured security/quota plugin is fatal.
