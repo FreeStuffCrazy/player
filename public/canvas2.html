@@ -131,8 +131,9 @@
     #shuffleBtn[aria-pressed="true"], #repeatBtn[aria-pressed="true"] { background: #0878e6; }
     #lyricsBtn[aria-pressed="true"], #queueBtn[aria-pressed="true"] { background: #0878e6; }
     #prevTrackBtn[hidden], #nextTrackBtn[hidden] { display: none; }
-    /* A tall or narrow screen puts the list under the cover. */
-    @media (max-aspect-ratio: 1/1), (max-width: 800px) {
+    /* A tall screen or a phone-sized one puts the list under the cover. A car's browser is often narrower than
+       800px but still wide, so it keeps the cover and the list side by side. */
+    @media (max-aspect-ratio: 1/1), (max-width: 560px) {
       #musicCover { grid-template-columns: 1fr; grid-template-rows: minmax(0, auto) minmax(0, 1fr); gap: 14px; padding: 8px 14px; }
       #musicCoverImg { width: min(30vh, 60vw); height: min(30vh, 60vw); }
       #musicNow { gap: 10px; }
@@ -256,6 +257,8 @@
        bar, so the seek bar and the time take a row of their own above the buttons. */
     @media (max-width: 1100px) {
       #controls { flex-wrap: wrap; row-gap: 8px; }
+      /* The controls are two rows tall here (about 136px), so the music screen leaves room for both. */
+      #musicCover { bottom: 140px; }
       #seekBar, #timeLabel { order: -1; }
       #seekBar { flex-basis: calc(100% - 140px); }
     }
