@@ -12,7 +12,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unli
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
 import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
-import { pageLogoUrl, withPageLogo } from './page-logo.js';
+import { pageLogoUrl, servePagesWithLogo } from './page-logo.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
 import { securityHeaders, sameOriginRequests, rateLimit, mediaProxyPath, safeError, accessLog } from './security.js';
@@ -26,6 +26,7 @@ import { createSubtitleLoads } from './subtitle-loads.js';
 import { createPublicAccountIds } from './account-ids.js';
 import { safeReturnPath } from './public/safe-navigation.js';
 import { screenFor, owner } from './screen-id.js';
+import { pipeUpstream as pipeUpstreamBody } from './pipe-upstream.js';
 
 const ITEM_KEY = process.env.ITEM_KEY;
 const PORT = process.env.PORT || 3000;
@@ -40,17 +41,7 @@ function sendUpstreamFailure(res, err) {
 
 // Handle asynchronous errors on both streams so disconnects and upstream timeouts
 // do not terminate the process.
-function pipeUpstream(upstream, res) {
-  const stream = Readable.fromWeb(upstream.body);
-  stream.on('error', (err) => {
-    console.error(`Upstream stream error: ${safeError(err)}`);
-    if (!res.headersSent) res.status(502).end();
-    else res.destroy();
-  });
-  res.on('error', () => stream.destroy());
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
-}
+const pipeUpstream = (upstream, res) => pipeUpstreamBody(upstream, res, safeError);
 
 // Plugins execute trusted server code and are loaded only when explicitly
 // configured. Failure to load a configured security/quota plugin is fatal.
@@ -409,10 +400,16 @@ app.post('/api/playback/usage',async(req,res)=>{
   const {playbackId,state}=req.body || {};
   if(typeof playbackId!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(playbackId) || !['playing','paused','stopped'].includes(state))return res.status(400).json({error:'Valid playback ID and state required'});
   if(state==='playing')markPlaybackActive();
+  // A page that is being left says so, and its stream is stopped now: the media server goes on showing it as playing
+  // (and counting up its place) until the transcode ends, which it would do only after a long idle wait.
+  const leaving=state==='stopped' && req.body.leave===true;
+  // Only the stream this page started: a late beacon from a page that was reloaded, or moved on to the next episode,
+  // must not end the stream that replaced it on the same screen.
+  const stopLeft=async()=>{ if(leaving)try{await playbackSessions.stopPlayback(viewerFor(req),playbackId);}catch{ /* a start is in progress; it replaces the stream itself */ } };
   try {
     // Without a limit plugin nothing is metered, so beginWatchTime never
     // registered this playback; there is no session that could have expired.
-    if(!(await accountKeyForRequest(req)))return res.json({ok:true,quota:null});
+    if(!(await accountKeyForRequest(req))){await stopLeft();return res.json({ok:true,quota:null});}
     const result=await watchTimeMeter.heartbeat(viewerFor(req),playbackId,state);
     if(result.exhausted)return res.status(403).json({error:'Playback time limit reached',code:'QUOTA_EXCEEDED',resetAt:result.quota?.resetAt});
     if(result.expired){if(PLAYBACK_DIAGNOSTICS)console.warn('[playback-lease] expired',playbackId);return res.status(409).json({error:'Playback heartbeat expired',code:'PLAYBACK_EXPIRED'});}
@@ -421,6 +418,7 @@ app.post('/api/playback/usage',async(req,res)=>{
       if(PLAYBACK_DIAGNOSTICS)console.warn('[playback-lease] stale',playbackId,code);
       return res.status(409).json({error:'Playback session changed',code});
     }
+    await stopLeft();
     res.json({ok:true,quota:publicQuota(result.quota)});
   }catch{res.status(503).json({error:'Unable to update watch time'});}
 });
@@ -433,7 +431,8 @@ app.get('/api/playback/diagnostics', (_req, res) => {
 });
 
 // Canvas diagnostics are sampled by the player; accept only fixed, bounded fields.
-app.post('/api/playback/canvas-health', rateLimit({ maximum: 12, windowMs: 60000 }), (req, res) => {
+// One player reports every 6s in diagnostics and every 15s otherwise; a car's front and rear screens share an address.
+app.post('/api/playback/canvas-health', rateLimit({ maximum: 40, windowMs: 60000 }), (req, res) => {
   const body = req.body || {};
   if (typeof body.playbackId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(body.playbackId)
     || !['loading', 'paused', 'playing', 'buffering', 'ended', 'error'].includes(body.state)) return res.status(400).end();
@@ -463,6 +462,8 @@ app.post('/api/playback/canvas-health', rateLimit({ maximum: 12, windowMs: 60000
     if (!['freeze', 'resume', 'hidden', 'visible', 'pagehide', 'previous-unclean'].includes(body.lifecycle)) return res.status(400).end();
     metrics.lifecycle = body.lifecycle;
   }
+  // The page's visible size (width x height @ pixel ratio), to fit the layout to a car's screen; diagnostics only.
+  if (PLAYBACK_DIAGNOSTICS && typeof body.viewport === 'string' && /^\d{1,5}x\d{1,5}@\d{1,2}(\.\d{1,2})?$/.test(body.viewport)) metrics.viewport = body.viewport;
   if (body.audioContextState != null) {
     if (!['none', 'suspended', 'running', 'closed', 'interrupted'].includes(body.audioContextState)) return res.status(400).end();
     metrics.audioContextState = body.audioContextState;
@@ -528,6 +529,7 @@ app.get('/api/start', async (req, res) => {
       try { await source.playback.start(req, res, { itemId, state, stopState }); }
       catch (error) { await stopState(state); throw error; }
       kind = state.active?.kind ?? null;
+      state.playbackId = String(req.query.playbackId || '');
     });
     // Where the time of a start goes, outside production: the previous stream's stop is waited for before the new one begins.
     if (PLAYBACK_DIAGNOSTICS) console.info('[start-timing]', JSON.stringify({ item: String(itemId), meterMs: Math.round(tMeter - t0), stopPreviousMs: Math.round(tStopped - tMeter), startMs: Math.round(performance.now() - tStopped) }));
@@ -742,14 +744,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 // A plugin can supply another address for the pages' logo (getLogoUrl).
 const logoUrl = pageLogoUrl(await firstPluginWith(plugins, 'getLogoUrl')?.getLogoUrl());
-if (logoUrl) {
-  // Read on each request: the security headers hash the file on each request, so a copy kept from start-up
-  // would stop matching its own hashes after an edit.
-  app.get(['/login', '/login.html', '/browse', '/browse.html'], (req, res) => {
-    const name = req.path.replace(/^\/|\.html$/g, '');
-    res.type('html').send(withPageLogo(readFileSync(`public/${name}.html`, 'utf8'), logoUrl));
-  });
-}
+if (logoUrl) servePagesWithLogo(app, logoUrl);
 
 // Use browse.html as the landing page.
 app.get('/', (_req, res) => res.redirect('/browse'));

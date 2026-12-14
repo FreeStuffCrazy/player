@@ -119,3 +119,24 @@ test('a screen that is busy starting is reported when its session is stopped, an
   release();
   await holding;
 });
+
+test('a stop for one playback does not end the stream that replaced it on the same screen', async () => {
+  const stopped = [];
+  const sessions = createPlaybackSessions({ stop: async active => stopped.push(active.sessionId) });
+  const start = (id, playbackId) => sessions.run(owner('s1', FRONT), async state => {
+    await sessions.stopState(state);
+    state.active = { sessionId: id };
+    state.playbackId = playbackId;
+  });
+  await start('stream-1', 'page-1');
+  await start('stream-2', 'page-2');
+  assert.deepEqual(stopped, ['stream-1']);
+  // The first page's last report arrives late.
+  await sessions.stopPlayback(owner('s1', FRONT), 'page-1');
+  assert.deepEqual(stopped, ['stream-1'], 'the new stream is left alone');
+  assert.ok(sessions.owns(owner('s1', FRONT), 'stream-2'));
+  await sessions.stopPlayback(owner('s1', FRONT), 'page-2');
+  assert.deepEqual(stopped, ['stream-1', 'stream-2'], 'its own page can end it');
+  await sessions.stopPlayback(owner('s1', FRONT), 'page-2');
+  assert.deepEqual(stopped, ['stream-1', 'stream-2'], 'and a repeat does nothing');
+});

@@ -42,6 +42,11 @@ export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, no
       return false;
     },
     async stopOwner(owner) { return run(owner, stopState, { create: false }); },
+    // Stops the stream only if it is the one this page started (state.playbackId, set when it began). A page that
+    // is being left can have its report arrive after the page that replaced it on the same screen has begun.
+    async stopPlayback(owner, playbackId) {
+      return run(owner, async state => { if (state.playbackId === playbackId) await stopState(state); }, { create: false });
+    },
     // Every screen is attempted; if any couldn't be stopped (one is busy starting), that is
     // reported, so a profile switch doesn't go ahead while a stream is still being set up.
     async stopSession(sessionId) {

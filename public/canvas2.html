@@ -131,8 +131,9 @@
     #shuffleBtn[aria-pressed="true"], #repeatBtn[aria-pressed="true"] { background: #0878e6; }
     #lyricsBtn[aria-pressed="true"], #queueBtn[aria-pressed="true"] { background: #0878e6; }
     #prevTrackBtn[hidden], #nextTrackBtn[hidden] { display: none; }
-    /* A tall or narrow screen puts the list under the cover. */
-    @media (max-aspect-ratio: 1/1), (max-width: 800px) {
+    /* A tall screen or a phone-sized one puts the list under the cover. A car's browser is often narrower than
+       800px but still wide, so it keeps the cover and the list side by side. */
+    @media (max-aspect-ratio: 1/1), (max-width: 560px) {
       #musicCover { grid-template-columns: 1fr; grid-template-rows: minmax(0, auto) minmax(0, 1fr); gap: 14px; padding: 8px 14px; }
       #musicCoverImg { width: min(30vh, 60vw); height: min(30vh, 60vw); }
       #musicNow { gap: 10px; }
@@ -256,6 +257,8 @@
        bar, so the seek bar and the time take a row of their own above the buttons. */
     @media (max-width: 1100px) {
       #controls { flex-wrap: wrap; row-gap: 8px; }
+      /* The controls are two rows tall here (about 136px), so the music screen leaves room for both. */
+      #musicCover { bottom: 140px; }
       #seekBar, #timeLabel { order: -1; }
       #seekBar { flex-basis: calc(100% - 140px); }
     }
@@ -972,6 +975,9 @@
       // (the browse page cannot be shown inside the frame).
       function leavePlayer() {
         if (embedded) { window.parent.postMessage({ type: MUSIC_MESSAGE, event: 'minimize' }, location.origin); return; }
+        // Tell the media server now that this is over, rather than leaving it to the page's unload to get through.
+        if (!isLive && !watchStateJustChanged) reportProgress('stopped', { useBeacon: true });
+        reportPlaybackState('stopped', { beacon: true, leave: true });
         location.replace(returnUrl);
       }
       backLinkEl.addEventListener('click', (ev) => {
@@ -1255,6 +1261,8 @@
         const heapBytes = performance.memory?.usedJSHeapSize;
         const body = { playbackId, live: isLive, quality: currentQuality, ...lastCanvasStats, ...segmentNetwork };
         if (playbackErrorText && lastCanvasStats.state === 'error') body.error = playbackErrorText;
+        // The page's visible size, for the non-production diagnostics (the server drops it in production).
+        body.viewport = `${innerWidth}x${innerHeight}@${Math.round((devicePixelRatio || 1) * 100) / 100}`;
         segmentNetwork.segmentSlowestMs = 0;
         segmentNetwork.segmentWaitSlowestMs = 0;
         if (Number.isFinite(heapBytes)) body.heapBytes = heapBytes;
@@ -2491,13 +2499,13 @@
 
       let usageInFlight = false;
       let queuedPlaybackState = null;
-      reportPlaybackState = (state, {beacon=false} = {}) => {
+      reportPlaybackState = (state, {beacon=false, leave=false} = {}) => {
         if(quotaExceededHandled || streamLimitHandled || heartbeatsPaused)return;
         // /api/start registers this playback ID; a report before then looks
         // like an expired session and would tear down a stream about to begin.
         if(!playbackRegistered)return;
         if(usageInFlight && !beacon){queuedPlaybackState=state;return;}
-        const body=JSON.stringify({playbackId,state});
+        const body=JSON.stringify(leave?{playbackId,state,leave:true}:{playbackId,state});
         const sentEpoch=usageEpoch;
         if(beacon && navigator.sendBeacon){navigator.sendBeacon('/api/playback/usage',new Blob([body],{type:'application/json'}));return;}
         usageInFlight=true;
@@ -2524,6 +2532,7 @@
 
       // Serialize progress reports and reject stale timestamps to avoid rewinding Plex state.
       let lastReportedMs = -1;
+      let lastReportedState = null;
       // What the viewer is on, told to the server so the media server can name it (current Tesla software does not
       // say so in its user agent).
       const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
@@ -2531,9 +2540,15 @@
       function reportProgress(state, { useBeacon = false } = {}) {
         if (!itemKey) return;
         const timeMs = Math.round(player.clock.currentTime * 1000);
-        if (timeMs <= lastReportedMs) return;
+        // Only a repeat is skipped. A report that says something new always goes: the media server goes on
+        // counting up from the last "playing" it heard until a "stopped" or "paused" reaches it, so dropping that
+        // one (the clock had not moved, or the viewer had skipped back past the last mark) left it playing on and
+        // saving a place further along than where the viewer left.
+        // (A jump back of more than two seconds is a skip back, so it goes too.)
+        if (state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) return;
         if (!useBeacon && reportInFlight) return;
         lastReportedMs = timeMs;
+        lastReportedState = state;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
         const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind };
         if (useBeacon && navigator.sendBeacon) {
@@ -2575,7 +2590,7 @@
       window.addEventListener('pagehide', () => {
         leaving = true;
         syncAddress();
-        reportPlaybackState('stopped', {beacon:true});
+        reportPlaybackState('stopped', {beacon:true, leave:true});
         player.liveAbort?.abort();
         if (!isLive && !watchStateJustChanged) reportProgress('stopped', { useBeacon: true });
         player.destroy?.();

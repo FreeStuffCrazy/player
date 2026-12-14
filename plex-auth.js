@@ -11,6 +11,7 @@ import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import { firstPluginWith } from './plugins.js';
+import { decodeXmlEntities } from './xml-entities.js';
 
 const SESSION_SECRET = process.env.SESSION_SECRET;
 if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
@@ -36,10 +37,6 @@ rmSync(path.join(dataDir, '.sessions.json'), { force: true });
 const PUBLIC_PATHS = new Set(['/login', '/login.html', '/safe-navigation.js', '/api/auth/plex/pin', '/api/auth/plex/poll', '/api/auth/plex/select-user', '/api/auth/plex/select-server', '/api/auth/plex/avatar']);
 
 // Parse the flat attribute-only XML returned by Plex Home endpoints when needed.
-function decodeXmlEntities(str) {
-  return str.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-}
-
 function parseXmlTags(xml, tagName) {
   const tagRegex = new RegExp(`<${tagName}\\b([^>]*?)/?>`, 'g');
   const attrRegex = /([a-zA-Z0-9_:]+)="([^"]*)"/g;
