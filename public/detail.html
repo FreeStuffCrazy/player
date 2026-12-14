@@ -154,8 +154,10 @@
       document.getElementById('genres').textContent = (item.genres || []).join(' · ');
       document.getElementById('summary').textContent = item.summary || '';
 
-      const resumable = isResumable(item);
+      let resumable = isResumable(item);
       if (resumable) document.getElementById('playBtn').replaceChildren(iconEl('play'), ' Resume');
+      // Marking an item watched or unwatched clears its resume point, so the page stops offering one.
+      const clearResume = () => { resumable = false; document.getElementById('playBtn').replaceChildren(iconEl('play'), ' Play'); };
       document.getElementById('playBtn').addEventListener('click', () => {
         const playParams = new URLSearchParams({ key: item.ratingKey });
         // Resume a bit before the stored offset so the last line of dialogue is not lost.
@@ -165,13 +167,17 @@
       });
       document.getElementById('watchedBtn').addEventListener('click', async (ev) => {
         ev.target.textContent = 'Marking…';
-        await fetch(`/api/library/watched/${encodeURIComponent(item.ratingKey)}`, { method: 'POST' }).catch(() => {});
-        ev.currentTarget.replaceChildren(iconEl('check'), ' Marked Watched');
+        const button = ev.currentTarget;
+        const res = await fetch(`/api/library/watched/${encodeURIComponent(item.ratingKey)}`, { method: 'POST' }).catch(() => null);
+        if (res?.ok) { clearResume(); button.replaceChildren(iconEl('check'), ' Marked Watched'); }
+        else button.replaceChildren(iconEl('check'), ' Could not mark watched');
       });
       document.getElementById('unwatchedBtn').addEventListener('click', async (ev) => {
         ev.target.textContent = 'Marking…';
-        await fetch(`/api/library/unwatched/${encodeURIComponent(item.ratingKey)}`, { method: 'POST' }).catch(() => {});
-        ev.currentTarget.replaceChildren(iconEl('back'), ' Marked Unwatched');
+        const button = ev.currentTarget;
+        const res = await fetch(`/api/library/unwatched/${encodeURIComponent(item.ratingKey)}`, { method: 'POST' }).catch(() => null);
+        if (res?.ok) { clearResume(); button.replaceChildren(iconEl('back'), ' Marked Unwatched'); }
+        else button.replaceChildren(iconEl('back'), ' Could not mark unwatched');
       });
     }
 
