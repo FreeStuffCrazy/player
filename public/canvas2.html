@@ -975,6 +975,9 @@
       // (the browse page cannot be shown inside the frame).
       function leavePlayer() {
         if (embedded) { window.parent.postMessage({ type: MUSIC_MESSAGE, event: 'minimize' }, location.origin); return; }
+        // Tell the media server now that this is over, rather than leaving it to the page's unload to get through.
+        if (!isLive && !watchStateJustChanged) reportProgress('stopped', { useBeacon: true });
+        reportPlaybackState('stopped', { beacon: true, leave: true });
         location.replace(returnUrl);
       }
       backLinkEl.addEventListener('click', (ev) => {
@@ -2496,13 +2499,13 @@
 
       let usageInFlight = false;
       let queuedPlaybackState = null;
-      reportPlaybackState = (state, {beacon=false} = {}) => {
+      reportPlaybackState = (state, {beacon=false, leave=false} = {}) => {
         if(quotaExceededHandled || streamLimitHandled || heartbeatsPaused)return;
         // /api/start registers this playback ID; a report before then looks
         // like an expired session and would tear down a stream about to begin.
         if(!playbackRegistered)return;
         if(usageInFlight && !beacon){queuedPlaybackState=state;return;}
-        const body=JSON.stringify({playbackId,state});
+        const body=JSON.stringify(leave?{playbackId,state,leave:true}:{playbackId,state});
         const sentEpoch=usageEpoch;
         if(beacon && navigator.sendBeacon){navigator.sendBeacon('/api/playback/usage',new Blob([body],{type:'application/json'}));return;}
         usageInFlight=true;
@@ -2587,7 +2590,7 @@
       window.addEventListener('pagehide', () => {
         leaving = true;
         syncAddress();
-        reportPlaybackState('stopped', {beacon:true});
+        reportPlaybackState('stopped', {beacon:true, leave:true});
         player.liveAbort?.abort();
         if (!isLive && !watchStateJustChanged) reportProgress('stopped', { useBeacon: true });
         player.destroy?.();

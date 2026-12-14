@@ -409,10 +409,14 @@ app.post('/api/playback/usage',async(req,res)=>{
   const {playbackId,state}=req.body || {};
   if(typeof playbackId!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(playbackId) || !['playing','paused','stopped'].includes(state))return res.status(400).json({error:'Valid playback ID and state required'});
   if(state==='playing')markPlaybackActive();
+  // A page that is being left says so, and its stream is stopped now: the media server goes on showing it as playing
+  // (and counting up its place) until the transcode ends, which it would do only after a long idle wait.
+  const leaving=state==='stopped' && req.body.leave===true;
+  const stopLeft=async()=>{ if(leaving)try{await stopOwner(req);}catch{ /* a start is in progress; it replaces the stream itself */ } };
   try {
     // Without a limit plugin nothing is metered, so beginWatchTime never
     // registered this playback; there is no session that could have expired.
-    if(!(await accountKeyForRequest(req)))return res.json({ok:true,quota:null});
+    if(!(await accountKeyForRequest(req))){await stopLeft();return res.json({ok:true,quota:null});}
     const result=await watchTimeMeter.heartbeat(viewerFor(req),playbackId,state);
     if(result.exhausted)return res.status(403).json({error:'Playback time limit reached',code:'QUOTA_EXCEEDED',resetAt:result.quota?.resetAt});
     if(result.expired){if(PLAYBACK_DIAGNOSTICS)console.warn('[playback-lease] expired',playbackId);return res.status(409).json({error:'Playback heartbeat expired',code:'PLAYBACK_EXPIRED'});}
@@ -421,6 +425,7 @@ app.post('/api/playback/usage',async(req,res)=>{
       if(PLAYBACK_DIAGNOSTICS)console.warn('[playback-lease] stale',playbackId,code);
       return res.status(409).json({error:'Playback session changed',code});
     }
+    await stopLeft();
     res.json({ok:true,quota:publicQuota(result.quota)});
   }catch{res.status(503).json({error:'Unable to update watch time'});}
 });
