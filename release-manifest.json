@@ -1,11 +1,13 @@
 [
   ".dockerignore",
   ".env.example",
+  ".github/dependabot.yml",
   ".github/workflows/ci.yml",
   ".gitignore",
   "admin-auth.js",
   "admin.html",
   "CONTRIBUTING.md",
+  "SECURITY.md",
   "DEPLOYMENT.md",
   "FAQ.md",
   "GETTING_STARTED_WITH_JELLYFIN.md",
