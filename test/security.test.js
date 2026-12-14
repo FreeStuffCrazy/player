@@ -299,15 +299,18 @@ test('a GET that starts playback needs an explicit same-origin signal', () => {
   assert.equal(run('/api/library/libraries', {}), 200);
 });
 
-test('an inline script whose end tag has spaces in it is still hashed', async () => {
+test('an inline script whose end tag has spaces or attributes in it is still hashed', async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const dir = mkdtempSync(path.join(tmpdir(), 'csp-pages-'));
   try {
-    const body = 'window.answer = 42;';
-    writeFileSync(path.join(dir, 'page.html'), `<html><script>${body}</script ></html>`);
-    const headers = {};
-    securityHeaders(dir)({ secure: true, path: '/page' }, { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } }, () => {});
-    assert.ok(headers['Content-Security-Policy'].includes(crypto.createHash('sha256').update(body).digest('base64')), 'the script is allowed by its hash');
+    // A browser ends a script at any of these.
+    for (const end of ['</script >', '</script\t\n bar>', '</SCRIPT x="y">']) {
+      const body = `window.answer = ${end.length};`;
+      writeFileSync(path.join(dir, 'page.html'), `<html><script>${body}${end}</html>`);
+      const headers = {};
+      securityHeaders(dir)({ secure: true, path: '/page' }, { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } }, () => {});
+      assert.ok(headers['Content-Security-Policy'].includes(crypto.createHash('sha256').update(body).digest('base64')), `the script ended by ${JSON.stringify(end)} is allowed by its hash`);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
