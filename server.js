@@ -403,7 +403,9 @@ app.post('/api/playback/usage',async(req,res)=>{
   // A page that is being left says so, and its stream is stopped now: the media server goes on showing it as playing
   // (and counting up its place) until the transcode ends, which it would do only after a long idle wait.
   const leaving=state==='stopped' && req.body.leave===true;
-  const stopLeft=async()=>{ if(leaving)try{await stopOwner(req);}catch{ /* a start is in progress; it replaces the stream itself */ } };
+  // Only the stream this page started: a late beacon from a page that was reloaded, or moved on to the next episode,
+  // must not end the stream that replaced it on the same screen.
+  const stopLeft=async()=>{ if(leaving)try{await playbackSessions.stopPlayback(viewerFor(req),playbackId);}catch{ /* a start is in progress; it replaces the stream itself */ } };
   try {
     // Without a limit plugin nothing is metered, so beginWatchTime never
     // registered this playback; there is no session that could have expired.
@@ -527,6 +529,7 @@ app.get('/api/start', async (req, res) => {
       try { await source.playback.start(req, res, { itemId, state, stopState }); }
       catch (error) { await stopState(state); throw error; }
       kind = state.active?.kind ?? null;
+      state.playbackId = String(req.query.playbackId || '');
     });
     // Where the time of a start goes, outside production: the previous stream's stop is waited for before the new one begins.
     if (PLAYBACK_DIAGNOSTICS) console.info('[start-timing]', JSON.stringify({ item: String(itemId), meterMs: Math.round(tMeter - t0), stopPreviousMs: Math.round(tStopped - tMeter), startMs: Math.round(performance.now() - tStopped) }));
