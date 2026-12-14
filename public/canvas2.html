@@ -1258,6 +1258,8 @@
         const heapBytes = performance.memory?.usedJSHeapSize;
         const body = { playbackId, live: isLive, quality: currentQuality, ...lastCanvasStats, ...segmentNetwork };
         if (playbackErrorText && lastCanvasStats.state === 'error') body.error = playbackErrorText;
+        // The page's visible size, for the non-production diagnostics (the server drops it in production).
+        body.viewport = `${innerWidth}x${innerHeight}@${Math.round((devicePixelRatio || 1) * 100) / 100}`;
         segmentNetwork.segmentSlowestMs = 0;
         segmentNetwork.segmentWaitSlowestMs = 0;
         if (Number.isFinite(heapBytes)) body.heapBytes = heapBytes;

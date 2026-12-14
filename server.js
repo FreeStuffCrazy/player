@@ -433,7 +433,8 @@ app.get('/api/playback/diagnostics', (_req, res) => {
 });
 
 // Canvas diagnostics are sampled by the player; accept only fixed, bounded fields.
-app.post('/api/playback/canvas-health', rateLimit({ maximum: 12, windowMs: 60000 }), (req, res) => {
+// One player reports every 6s in diagnostics and every 15s otherwise; a car's front and rear screens share an address.
+app.post('/api/playback/canvas-health', rateLimit({ maximum: 40, windowMs: 60000 }), (req, res) => {
   const body = req.body || {};
   if (typeof body.playbackId !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(body.playbackId)
     || !['loading', 'paused', 'playing', 'buffering', 'ended', 'error'].includes(body.state)) return res.status(400).end();
@@ -463,6 +464,8 @@ app.post('/api/playback/canvas-health', rateLimit({ maximum: 12, windowMs: 60000
     if (!['freeze', 'resume', 'hidden', 'visible', 'pagehide', 'previous-unclean'].includes(body.lifecycle)) return res.status(400).end();
     metrics.lifecycle = body.lifecycle;
   }
+  // The page's visible size (width x height @ pixel ratio), to fit the layout to a car's screen; diagnostics only.
+  if (PLAYBACK_DIAGNOSTICS && typeof body.viewport === 'string' && /^\d{1,5}x\d{1,5}@\d{1,2}(\.\d{1,2})?$/.test(body.viewport)) metrics.viewport = body.viewport;
   if (body.audioContextState != null) {
     if (!['none', 'suspended', 'running', 'closed', 'interrupted'].includes(body.audioContextState)) return res.status(400).end();
     metrics.audioContextState = body.audioContextState;

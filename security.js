@@ -111,6 +111,9 @@ export function accessLog(logPath, { production = process.env.NODE_ENV === 'prod
       // Only the quality tier name from the query string -- never the full
       // query, which can carry item keys and other request details.
       const quality = urlPath === '/api/start' ? (req.query?.quality || 'high') : '-';
+      // Outside production, which screen of a car sent it (a random per-tab ID, never a credential).
+      const told = req.get('x-player-screen') || req.query?.screen;
+      const screen = !production && typeof told === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(told) ? ` screen=${told.slice(0, 8)}` : '';
       const line = `${new Date().toISOString()} ${req.ip} ${req.method} ${urlPath} ${res.statusCode} ${Date.now() - start}ms quality=${quality} "${ua}"\n`;
       if (size >= maxBytes) rotate();
       stream.write(line);
