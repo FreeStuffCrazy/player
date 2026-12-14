@@ -2529,6 +2529,7 @@
 
       // Serialize progress reports and reject stale timestamps to avoid rewinding Plex state.
       let lastReportedMs = -1;
+      let lastReportedState = null;
       // What the viewer is on, told to the server so the media server can name it (current Tesla software does not
       // say so in its user agent).
       const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
@@ -2536,9 +2537,15 @@
       function reportProgress(state, { useBeacon = false } = {}) {
         if (!itemKey) return;
         const timeMs = Math.round(player.clock.currentTime * 1000);
-        if (timeMs <= lastReportedMs) return;
+        // Only a repeat is skipped. A report that says something new always goes: the media server goes on
+        // counting up from the last "playing" it heard until a "stopped" or "paused" reaches it, so dropping that
+        // one (the clock had not moved, or the viewer had skipped back past the last mark) left it playing on and
+        // saving a place further along than where the viewer left.
+        // (A jump back of more than two seconds is a skip back, so it goes too.)
+        if (state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) return;
         if (!useBeacon && reportInFlight) return;
         lastReportedMs = timeMs;
+        lastReportedState = state;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
         const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind };
         if (useBeacon && navigator.sendBeacon) {
