@@ -6,7 +6,7 @@ const html = readFileSync(new URL('../public/login.html', import.meta.url), 'utf
 const handler = id => {
   const start = html.indexOf(`getElementById('${id}').addEventListener('click'`) >= 0
     ? html.indexOf(`getElementById('${id}').addEventListener('click'`)
-    : html.indexOf(`${id.replace(/^jellyfin/, 'jellyfin')}.addEventListener('click'`);
+    : html.indexOf(`${id}.addEventListener('click'`);
   assert.ok(start > 0, `${id} has a click handler`);
   return html.slice(start, html.indexOf('});', start));
 };

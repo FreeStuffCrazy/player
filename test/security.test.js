@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createLoginTransactions, parseCookies, rateLimit, readBodyText, sameOriginRequests, securityHeaders, avatarUrl, fetchAvatar, mediaProxyPath, safeError } from '../security.js';
 import { safeReturnPath } from '../public/safe-navigation.js';
@@ -296,4 +297,17 @@ test('a GET that starts playback needs an explicit same-origin signal', () => {
   // Pages and other reads are untouched.
   assert.equal(run('/canvas2', {}), 200);
   assert.equal(run('/api/library/libraries', {}), 200);
+});
+
+test('an inline script whose end tag has spaces in it is still hashed', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(path.join(tmpdir(), 'csp-pages-'));
+  try {
+    const body = 'window.answer = 42;';
+    writeFileSync(path.join(dir, 'page.html'), `<html><script>${body}</script ></html>`);
+    const headers = {};
+    securityHeaders(dir)({ secure: true, path: '/page' }, { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } }, () => {});
+    assert.ok(headers['Content-Security-Policy'].includes(crypto.createHash('sha256').update(body).digest('base64')), 'the script is allowed by its hash');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

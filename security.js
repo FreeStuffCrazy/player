@@ -124,7 +124,7 @@ export function accessLog(logPath, { production = process.env.NODE_ENV === 'prod
 
 function scriptHashes(html) {
   const hashes = [];
-  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
     if (match[1].trim()) hashes.push(`'sha256-${crypto.createHash('sha256').update(match[1]).digest('base64')}'`);
   }
   return hashes;

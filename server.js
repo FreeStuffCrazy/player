@@ -12,7 +12,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unli
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
 import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
-import { pageLogoUrl, withPageLogo } from './page-logo.js';
+import { pageLogoUrl, servePagesWithLogo } from './page-logo.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
 import { securityHeaders, sameOriginRequests, rateLimit, mediaProxyPath, safeError, accessLog } from './security.js';
@@ -742,14 +742,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 // A plugin can supply another address for the pages' logo (getLogoUrl).
 const logoUrl = pageLogoUrl(await firstPluginWith(plugins, 'getLogoUrl')?.getLogoUrl());
-if (logoUrl) {
-  // Read on each request: the security headers hash the file on each request, so a copy kept from start-up
-  // would stop matching its own hashes after an edit.
-  app.get(['/login', '/login.html', '/browse', '/browse.html'], (req, res) => {
-    const name = req.path.replace(/^\/|\.html$/g, '');
-    res.type('html').send(withPageLogo(readFileSync(`public/${name}.html`, 'utf8'), logoUrl));
-  });
-}
+if (logoUrl) servePagesWithLogo(app, logoUrl);
 
 // Use browse.html as the landing page.
 app.get('/', (_req, res) => res.redirect('/browse'));
