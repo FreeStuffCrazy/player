@@ -6,8 +6,14 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # Minor and patch updates together; a major version arrives on its own, to be tried by itself.
       npm:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Express 5 changes route path syntax (the /proxy/* routes), so it is a migration, not an update.
+      - dependency-name: express
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:
