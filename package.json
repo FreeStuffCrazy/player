@@ -15,7 +15,7 @@
   "dependencies": {
     "@simplewebauthn/browser": "13.3.0",
     "@simplewebauthn/server": "13.3.3",
-    "dotenv": "^16.4.5",
+    "dotenv": "^18.0.10",
     "express": "^4.19.2",
     "hls.js": "^1.7.4",
     "qrcode-generator": "2.0.4"
