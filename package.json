@@ -17,7 +17,7 @@
     "@simplewebauthn/server": "13.3.3",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "hls.js": "^1.7.4",
+    "hls.js": "^1.7.5",
     "qrcode-generator": "2.0.4"
   },
   "license": "MIT",
