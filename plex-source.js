@@ -337,7 +337,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     try {
       const token = tokenForRequest(req);
       const plexUrl = urlForRequest(req);
-      const targetPath = req.params[0];
+      const targetPath = req.params.splat.join('/');
       const ownedSession = plexSessionId('/' + targetPath);
       if (!mediaProxyPath(targetPath, ownedSession) || !ownsSession(ownedSession)) return res.status(403).end();
       const url = new URL(`${plexUrl}/${targetPath}`);

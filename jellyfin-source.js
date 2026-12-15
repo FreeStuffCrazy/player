@@ -1134,7 +1134,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
   async function proxyMedia(req, res, { ownsSession }) {
     try {
       const credential = credentialFor(req);
-      const path = req.params[0];
+      const path = req.params.splat.join('/');
       const query = new URL(req.originalUrl, 'http://local').searchParams;
       const playSessionId = query.get('PlaySessionId');
       if (!MEDIA_PATH.test(path) || /[%\\]/.test(path) || ![...query.keys()].every(key => !/^api_?key$/i.test(key))

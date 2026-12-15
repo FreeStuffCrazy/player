@@ -10,10 +10,6 @@ updates:
       npm:
         patterns: ["*"]
         update-types: ["minor", "patch"]
-    ignore:
-      # Express 5 changes route path syntax (the /proxy/* routes), so it is a migration, not an update.
-      - dependency-name: express
-        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:

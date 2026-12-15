@@ -161,7 +161,7 @@ the pages read:
   `quality-tiers.js`) and, for captions burned into the picture,
   `req.query.subtitle` (a track ID from `subtitleTracks` whose `kind` is `burn`).
   Throw to fail; core cleans up.
-- `proxy(req, res, { ownsSession })` serves `/proxy/*`. Before fetching anything,
+- `proxy(req, res, { ownsSession })` serves `/proxy/*splat` (the rest of the path is `req.params.splat`, a list of segments). Before fetching anything,
   require `ownsSession(sessionId)` to be true for the stream's session ID and that the
   path is one you generated, so one viewer cannot read another's stream or turn the
   proxy into a general fetcher. When your server has not answered in time (a drive
