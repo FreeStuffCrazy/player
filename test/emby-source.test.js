@@ -115,7 +115,7 @@ app.get('/api/start', async (req, res) => {
   try { await source.playback.start(req, res, { itemId: req.query.key, state, stopState: async () => {} }); owned.add(state.active?.sessionId); }
   catch (error) { res.status(500).json({ error: error.message }); }
 });
-app.get('/proxy/*', (req, res) => source.playback.proxy(req, res, { ownsSession: id => owned.has(id) }));
+app.get('/proxy/*splat', (req, res) => source.playback.proxy(req, res, { ownsSession: id => owned.has(id) }));
 const library = read => async (req, res) => { try { res.json(await read(source.library(req), req)); } catch (error) { res.status(error.message === 'Not authenticated' ? 401 : 502).json({ error: error.message }); } };
 app.get('/lib/libraries', library(lib => lib.libraries()));
 app.get('/lib/items/:id', library((lib, req) => lib.libraryItems(req.params.id, {})));
@@ -251,6 +251,9 @@ test('the proxy only serves this viewer\'s own streams and known media paths', a
     '/proxy/videos/909/hls1/main/0.ts',                                              // no session
     `/proxy/Users/${USER_ID}/Items?PlaySessionId=${PLAY}`,                            // not a media path
     `/proxy/videos/909/hls1/main/..%2F..%2Fx.ts?PlaySessionId=${PLAY}`,               // encoded traversal
+    `/proxy/videos/909/hls1/main/%2e%2e/%2e%2e/x.ts?PlaySessionId=${PLAY}`,           // dots written as escapes
+    `/proxy/videos/909/hls1/main/%252e%252e%252f0.ts?PlaySessionId=${PLAY}`,          // escaped twice
+    `/proxy/videos%5C909/hls1/main/0.ts?PlaySessionId=${PLAY}`,                       // a backslash
     `/proxy/videos/909/hls1/main/0.ts?PlaySessionId=${PLAY}&api_key=stolen`,          // a key from the browser
   ]) assert.equal((await send(path)).status, 403, path);
   const before = calls.length;

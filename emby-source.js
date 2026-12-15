@@ -1058,7 +1058,7 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
   async function proxyMedia(req, res, { ownsSession }) {
     try {
       const credential = credentialFor(req);
-      const path = req.params[0];
+      const path = req.params.splat.join('/');
       const params = new URL(req.originalUrl, 'http://local').searchParams;
       const playSessionId = params.get('PlaySessionId');
       if (!MEDIA_PATH.test(path) || /[%\\]/.test(path) || ![...params.keys()].every(key => !/^api_?key$/i.test(key))

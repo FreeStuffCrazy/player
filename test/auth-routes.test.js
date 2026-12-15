@@ -182,7 +182,9 @@ test('actual login routes bind state, fail closed, ignore forged profile data an
   assert.equal(proxy.status, 403);
   const largeThumb = await request('/api/plex/thumb?path=/library/metadata/1/thumb/1&width=999999', { cookie: sessionCookie });
   assert.equal(largeThumb.status, 400);
-  const tampered = sessionCookie.slice(0, -2) + (sessionCookie.endsWith('A') ? 'BB' : 'AA');
+  // Change the first character of the value: every bit of it is signed, unlike the last character of a base64 string, whose spare bits can be changed without changing what it decodes to.
+  const valueStart = sessionCookie.indexOf('=') + 1;
+  const tampered = sessionCookie.slice(0, valueStart) + (sessionCookie[valueStart] === 'A' ? 'B' : 'A') + sessionCookie.slice(valueStart + 1);
   assert.equal((await request('/api/auth/me', { cookie: tampered })).status, 401);
   const asLogin = 'freeStuffCrazyPlayerSession=' + loginCookie.split('=')[1];
   assert.equal((await request('/api/auth/me', { cookie: asLogin })).status, 401);

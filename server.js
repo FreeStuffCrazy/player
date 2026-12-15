@@ -571,7 +571,7 @@ const pluginRouteContext = {
 };
 for (const p of plugins) await p.registerRoutes?.(app, pluginRouteContext);
 
-app.get('/proxy/*', (req, res) => sourceFor(req).playback.proxy(req, res, {
+app.get('/proxy/*splat', (req, res) => sourceFor(req).playback.proxy(req, res, {
   ownsSession: id => playbackSessions.ownsInSession(sessionIdFor(req), id),
 }));
 
@@ -753,7 +753,9 @@ app.use(express.static('public', { extensions: ['html'] }));
 
 app.use((err, req, res, next) => {
   if (res.headersSent) return res.destroy();
-  res.status(err.type === 'entity.too.large' ? 413 : 400).json({ error: 'Invalid request' });
+  // A request body that could not be read is the sender's error; anything else (a route that threw or rejected) is ours.
+  const status = err.type === 'entity.too.large' ? 413 : (err.status >= 400 && err.status < 500 ? 400 : 500);
+  res.status(status).json({ error: status === 500 ? 'Server error' : 'Invalid request' });
 });
 
 // Use a checkout-level lock to prevent stale instances on different ports.
