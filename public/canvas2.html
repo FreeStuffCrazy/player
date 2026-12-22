@@ -2573,7 +2573,7 @@
       // say so in its user agent).
       const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
       let reportInFlight = false;
-      let queuedReport = null; // the latest report asked for while another was on its way
+      let queuedReport = null; // the latest report asked for while another was on its way: { state, force }
       // The clock is not where the viewer was until the resume has been applied: a report before then would save 0.
       let progressReady = false;
       let pictureChecks = 0;
@@ -2598,7 +2598,8 @@
         // (Unless it is forced: the picture coming up is news even when nothing else has changed.)
         if (!force && state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) { queuedReport = null; return; }
         // One report at a time; a newer one asked for meanwhile goes when this is done, not lost.
-        if (!useBeacon && reportInFlight) { queuedReport = state; return; }
+        // (A forced one stays forced when it is queued: it is the picture coming up, which a repeat of the state would hide.)
+        if (!useBeacon && reportInFlight) { queuedReport = { state, force: force || queuedReport?.force === true }; return; }
         lastReportedMs = timeMs;
         lastReportedState = state;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
@@ -2621,7 +2622,7 @@
             .catch(() => {})
             .finally(() => {
               reportInFlight = false;
-              if (queuedReport) { const next = queuedReport; queuedReport = null; try { reportProgress(next); } catch { /* the next timer one will do */ } }
+              if (queuedReport) { const next = queuedReport; queuedReport = null; try { reportProgress(next.state, { force: next.force }); } catch { /* the next timer one will do */ } }
             });
         }
       }
@@ -3246,10 +3247,13 @@
       const HOLD_MAX_MS = 30000;
       let holding = false;
       let holdFrom = 0;
+      const gaveUpOn = new Set(); // screens that did not load within HOLD_MAX_MS: left alone, rather than waited for again every 30 seconds
       let holdCooldownUntil = 0; // after a wait, not again at once: whatever is wrong should not make this stop over and over
       function holdForControlled(list) {
         if (isLive || isMusic || syncLocked) return;
-        const loading = list.filter(screen => screen.loading);
+        // A screen this has already waited for to the limit is not waited for again until it has come up (or gone).
+        for (const id of [...gaveUpOn]) if (!list.some(screen => screen.id === id && screen.loading)) gaveUpOn.delete(id);
+        const loading = list.filter(screen => screen.loading && !gaveUpOn.has(screen.id));
         if (!holding) {
           if (!loading.length || player.state !== 'playing' || performance.now() < holdCooldownUntil) return;
           holding = true;
@@ -3262,6 +3266,7 @@
         if (loading.length && performance.now() - holdFrom < HOLD_MAX_MS) return;
         holding = false;
         holdCooldownUntil = performance.now() + 10000;
+        for (const screen of loading) gaveUpOn.add(screen.id);
         hideBanner();
         player.play();
       }
