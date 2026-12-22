@@ -827,8 +827,10 @@ if (process.env.NODE_ENV !== 'production') {
   const swapped = readFileSync('public/favicon.svg', 'utf8').replace(/#10254a|#ffc233/gi, color => (color.toLowerCase() === '#10254a' ? '#ffc233' : '#10254a'));
   app.get('/favicon.svg', (_req, res) => res.type('image/svg+xml').set('Cache-Control', 'no-cache').send(swapped));
   // The home-screen icons get the same swap, so a development copy is told apart there too.
+  // (Read once here, like the favicon above, so a request touches no file.)
   for (const name of ['apple-touch-icon', 'icon-192', 'icon-512']) {
-    app.get(`/${name}.png`, (_req, res) => res.set('Cache-Control', 'no-cache').sendFile(`public/${name}-dev.png`, { root: process.cwd() }));
+    const icon = readFileSync(`public/${name}-dev.png`);
+    app.get(`/${name}.png`, (_req, res) => res.type('image/png').set('Cache-Control', 'no-cache').send(icon));
   }
 }
 
