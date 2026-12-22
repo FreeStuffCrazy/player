@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fullscreenMode, goFullscreen, isTeslaBrowser, looksLikeCarBrowser, teslaOverride, noteTeslaFullscreen, inTeslaFullscreen, TESLA_RETURN_MARK } from '../public/fullscreen.js';
+import { fullscreenMode, goFullscreen, isIosBrowser, isInstalledApp, isTeslaBrowser, looksLikeCarBrowser, teslaOverride, noteTeslaFullscreen, inTeslaFullscreen, TESLA_RETURN_MARK } from '../public/fullscreen.js';
 // The address the Tesla way comes back to, without the mark it adds (see noteTeslaFullscreen).
 const returnOf = (destination) => { const back = new URL(new URL(destination).searchParams.get('q')); back.searchParams.delete(TESLA_RETURN_MARK); return back.href; };
 const base = () => ({ documentElement: {}, fullscreenEnabled: false });
@@ -215,4 +215,23 @@ test('on a car, fullscreen that the browser says yes to but that does not fill t
     assert.equal(urls.length === 1, redirected, `window ${after}px after`);
     assert.equal(exited, redirected, 'the empty fullscreen is left first');
   }
+});
+
+test('an iPhone or iPad is told how to get fullscreen when the page cannot be made fullscreen', async () => {
+  const iphone = { navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 } };
+  const ipad = { navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15', maxTouchPoints: 5 } };
+  const mac = { navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15', maxTouchPoints: 0 } };
+  assert.equal(isIosBrowser(iphone), true);
+  assert.equal(isIosBrowser(ipad), true, 'iPadOS says it is a Mac, but has a touchscreen');
+  assert.equal(isIosBrowser(mac), false);
+  // Canvas has no video of its own to fullscreen, and Safari on a phone cannot fullscreen a page.
+  await assert.rejects(goFullscreen({ doc: base(), tesla: false, ios: true, url: 'http://localhost' }), /Home Screen/);
+  await assert.rejects(goFullscreen({ doc: base(), tesla: false, ios: false, url: 'http://localhost' }), /Try Standard playback/);
+});
+
+test('a page opened from the Home Screen is an installed app', () => {
+  assert.equal(isInstalledApp({ navigator: { standalone: true } }), true);
+  assert.equal(isInstalledApp({ navigator: {}, matchMedia: query => ({ matches: query === '(display-mode: standalone)' }) }), true);
+  assert.equal(isInstalledApp({ navigator: {}, matchMedia: () => ({ matches: false }) }), false);
+  assert.equal(isInstalledApp({ navigator: {} }), false);
 });

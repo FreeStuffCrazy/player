@@ -63,9 +63,20 @@ The car must be in **Park** to start it. Once it is running, it keeps working.
 5. Click through the YouTube screen that appears.
 6. Wait until the player interface shows on the front screen.
 7. On the rear screen, switch to the **Theater** tab. The player interface should now show there too.
-8. Choose a title and press Play.
+8. Sign in on the rear screen as well, with the same profile as the front, then choose a title and press Play.
 
 Follow the order: the rear screen has to be off Theater until the player is up on the front. If it stays blank, move it off Theater, repeat steps 4 to 6 on the front, then switch back to Theater. If you sign out or the front screen reloads, put the car back in Park and start again.
+
+### Controlling the rear screen from the front
+
+Once both screens are signed in as the same profile, the front screen can play on the rear one without anyone touching it.
+
+1. On the front screen, tap the **Link** button (a chain icon) at the top of the browse page or the player.
+2. Choose the rear screen from the list. With only one other screen, Link just turns it on.
+3. The rear screen shows a waiting page. Choose a title on the front and press Play, and the rear screen plays it too, at the same place.
+4. Pause, play, skipping and scrubbing on the front follow on the rear, and so does the next episode. The rear screen's own controls are off while it is linked.
+
+Tap the Link button again to let go. It can be used from either screen: on the rear screen it reads **Linked** and lets go of the front. One screen can control several, but a screen can only be controlled by one at a time, and only screens signed in as the same profile appear in the list. If the front screen is closed, the rear one is let go within a few seconds. A linked screen uses Canvas playback when it can, which needs HTTPS, so the two stay within a fraction of a second of each other.
 
 ## For developers
 

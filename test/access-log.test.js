@@ -38,6 +38,8 @@ test('in production only errors, page loads, playback starts and deliberate acti
     { method: 'POST', path: '/api/plex/progress', status: 200 },
     { method: 'POST', path: '/api/library/progress', status: 200 },
     { method: 'POST', path: '/progress', status: 200 },
+    { method: 'POST', path: '/api/library/screens', status: 200 },
+    { method: 'POST', path: '/api/library/screens/leave', status: 204 },
   ];
   for (const entry of kept) assert.equal(worthLogging(entry), true, JSON.stringify(entry));
   for (const entry of dropped) assert.equal(worthLogging(entry), false, JSON.stringify(entry));

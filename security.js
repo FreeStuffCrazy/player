@@ -69,7 +69,7 @@ export function rateLimit({ maximum, windowMs = 60000, now = Date.now, maxKeys =
 const ACCESS_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const LOGGED_PAGES = new Set(['/', '/login', '/browse', '/canvas2', '/canvas', '/detail', '/admin', '/link']);
 // Background posts a player sends every few seconds while it plays.
-const HEARTBEAT_POSTS = /^\/(api\/)?(playback\/(usage|canvas-health)|(plex\/|library\/)?progress)$/;
+const HEARTBEAT_POSTS = /^\/(api\/)?(playback\/(usage|canvas-health)|(plex\/|library\/)?progress|(plex\/|library\/)screens(\/leave)?)$/;
 
 // In production the log answers who came and what failed, not every thumbnail,
 // heartbeat and media segment: errors, page loads, playback starts and

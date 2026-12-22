@@ -64,6 +64,17 @@ export function inTeslaFullscreen({ storage = storageOf(), height = globalThis.i
   return noted > 0 && Number.isFinite(height) && height >= noted - 2;
 }
 
+// An iPhone or iPad (iPadOS says it is a Mac, with a touchscreen).
+export function isIosBrowser(win = globalThis) {
+  const ua = win.navigator?.userAgent || '';
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && win.navigator?.maxTouchPoints > 1);
+}
+
+// There the page cannot be made fullscreen from inside Safari (only a video can, and Canvas has none), but a page
+// added to the Home Screen opens with no browser around it.
+const ADD_TO_HOME_SCREEN = 'For fullscreen, add this page to your Home Screen (tap Share, then Add to Home Screen) and open it from there.';
+const needsHomeScreen = () => isIosBrowser() && !isInstalledApp();
+
 export function fullscreenMode(doc, video, tesla = false) {
   // Tesla always uses its dedicated path, irrespective of exposed browser APIs.
   if (tesla) return 'tesla';
@@ -92,7 +103,7 @@ export function fullscreenReturnUrl(url, playback) {
 export async function goFullscreen({
   doc = document, video = null, tesla = isTeslaBrowser(), navigate = url => { window.location.href = url; },
   url = window.location.href, playback = null, carLike = looksLikeCarBrowser(), settleMs = 250,
-  viewportHeight = () => globalThis.innerHeight,
+  viewportHeight = () => globalThis.innerHeight, ios = needsHomeScreen(),
 } = {}) {
   const mode = fullscreenMode(doc, video, tesla);
   // The Tesla way: a page on YouTube's domain puts the browser in fullscreen, then sends it back here.
@@ -129,18 +140,39 @@ export async function goFullscreen({
     return undefined;
   }
   if (mode === 'video') return video.webkitEnterFullscreen();
-  throw new Error('This browser cannot fullscreen this playback mode. Try Standard playback for native video fullscreen.');
+  throw new Error(ios ? ADD_TO_HOME_SCREEN : 'This browser cannot fullscreen this playback mode. Try Standard playback for native video fullscreen.');
+}
+
+// Opened from a phone's home screen, the page already fills the screen with no browser around it (iOS says so with
+// navigator.standalone; other browsers with the display mode). Not the "fullscreen" display mode: a page taken
+// fullscreen from a browser is in it too, and then the button is what leaves it.
+export function isInstalledApp(win = globalThis) {
+  try {
+    return win.navigator?.standalone === true
+      || win.matchMedia?.('(display-mode: standalone)')?.matches === true;
+  } catch { return false; }
 }
 
 export function setupFullscreenButton(btn, { video = null, getPlaybackState = () => null } = {}) {
   if (!btn) return;
+  // Nothing to take fullscreen from, and nothing to hide: the button has no use there.
+  if (isInstalledApp()) { btn.hidden = true; btn.style.display = 'none'; return; }
   noteTeslaFullscreen();
   const tesla = isTeslaBrowser();
   const status = document.createElement('span');
   status.setAttribute('role', 'status');
-  status.style.cssText = 'color:#fff;background:#222;font:13px system-ui;padding:8px;border-radius:6px;max-width:280px';
+  // A note floating over the page, not a part of the bar the button is in: there it squeezed the other buttons.
+  status.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:calc(env(safe-area-inset-top, 0px) + 64px);z-index:2147483000;box-sizing:border-box;width:min(340px, calc(100vw - 32px));color:#fff;background:#222;border:1px solid #555;font:14px/1.4 system-ui;padding:12px 14px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.5);cursor:pointer';
   status.hidden = true;
-  btn.after(status);
+  document.body.append(status);
+  let statusTimer = null;
+  const say = text => {
+    status.textContent = text;
+    status.hidden = false;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => { status.hidden = true; }, 8000);
+  };
+  status.addEventListener('click', () => { status.hidden = true; });
   btn.style.display = '';
   function update() {
     if (inTeslaFullscreen()) { btn.style.display = 'none'; status.hidden = true; return; }
@@ -153,22 +185,25 @@ export function setupFullscreenButton(btn, { video = null, getPlaybackState = ()
     label.textContent = exiting ? ' Exit fullscreen' : ' Fullscreen';
     btn.replaceChildren(iconEl(exiting ? 'fullscreen-exit' : 'fullscreen', '', document), label);
     btn.classList.add('shortLabel');
-    // Pages without a video (browse) have nothing to fall back to, e.g. on iPhone.
-    if (!video) btn.style.display = mode === 'unavailable' ? 'none' : '';
+    // On an iPhone the button says how to get fullscreen (add the page to the Home Screen) rather than going.
+    const addHint = mode === 'unavailable' && needsHomeScreen();
+    // Pages without a video (browse) have nothing to fall back to, otherwise.
+    if (!video) btn.style.display = mode === 'unavailable' && !addHint ? 'none' : '';
     btn.setAttribute('aria-label', exiting ? 'Exit fullscreen' : 'Enter fullscreen');
     btn.setAttribute('aria-pressed', String(exiting));
-    btn.setAttribute('aria-disabled', String(mode === 'unavailable'));
-    btn.title = mode === 'unavailable'
+    btn.setAttribute('aria-disabled', String(mode === 'unavailable' && !addHint));
+    btn.title = addHint ? 'Fullscreen: add this page to your Home Screen'
+      : mode === 'unavailable'
       ? 'Fullscreen is unavailable for this playback mode in this browser'
       : mode === 'video' ? 'Open native video fullscreen' : exiting ? 'Exit fullscreen' : 'Enter fullscreen';
   }
   btn.addEventListener('click', async () => {
-    status.hidden = true;
+    // With the note up, tapping the button again puts it away (rather than saying the same again).
+    if (!status.hidden) { status.hidden = true; clearTimeout(statusTimer); return; }
     try { await goFullscreen({ video, tesla, playback: getPlaybackState() }); }
     catch (err) {
-      status.textContent = fullscreenMode(document, video, tesla) === 'unavailable'
-        ? err.message : 'Fullscreen was blocked by the browser. Try again or use the browser’s fullscreen control.';
-      status.hidden = false;
+      say(fullscreenMode(document, video, tesla) === 'unavailable'
+        ? err.message : 'Fullscreen was blocked by the browser. Try again or use the browser’s fullscreen control.');
     }
     update();
   });

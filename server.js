@@ -26,6 +26,7 @@ import { createSubtitleLoads } from './subtitle-loads.js';
 import { createPublicAccountIds } from './account-ids.js';
 import { safeReturnPath } from './public/safe-navigation.js';
 import { screenFor, owner } from './screen-id.js';
+import { createScreenPositions } from './screen-positions.js';
 import { pipeUpstream as pipeUpstreamBody } from './pipe-upstream.js';
 
 const ITEM_KEY = process.env.ITEM_KEY;
@@ -78,7 +79,8 @@ const recentlyMarked = createRecentlyMarked();
 const sourceFor = req => sessionSourceFor(req) || defaultSource;
 // Pages and endpoints anyone may load, signed in or not.
 const SIGN_IN_PAGES = new Set(['/login', '/login.html']);
-const PUBLIC_PATHS = new Set(['/login', '/login.html', '/safe-navigation.js', '/icons.js', '/favicon.svg', '/api/auth/sources', '/api/auth/setup']);
+// (The app icons and manifest are public too: a phone fetches them when a page is put on the home screen.)
+const PUBLIC_PATHS = new Set(['/login', '/login.html', '/safe-navigation.js', '/icons.js', '/favicon.svg', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest', '/api/auth/sources', '/api/auth/setup']);
 // Plugins may list pages and APIs of their own that work without signing in
 // (`publicPaths`, exact paths). They must not expose anything account-specific.
 const pluginPublicPaths = new Set(plugins.flatMap(plugin => (Array.isArray(plugin.publicPaths) ? plugin.publicPaths : [])
@@ -97,6 +99,21 @@ const sessionIdFor = req => sessionSourceFor(req)?.auth.getSessionId(req) || (!c
 // A playback belongs to a session and the screen playing it, so a Tesla's front and rear screens
 // (one browser profile, one session) don't replace each other's stream.
 const viewerFor = req => owner(sessionIdFor(req), screenFor(req));
+// Where each of an account's screens is in its video, so one screen can be brought to where another is.
+const screenPositions = createScreenPositions();
+setInterval(() => screenPositions.sweep(), 60000).unref();
+// The screens that link to each other are the ones signed in as the same person: the same profile of the same account
+// (a car's front and rear screens each sign in on their own, and two people of one household are not each other's
+// screens). With no profile or account to go by, the ones in the same session.
+const syncGroupFor = async req => {
+  try {
+    const source = sourceFor(req);
+    const profile = source.auth.getSessionProfileId?.(req) || '';
+    const account = (await accountKeyForRequest(req)) || '';
+    if (profile) return `${source.id}|${account}|${profile}`;
+    return account ? `${source.id}|${account}|` : sessionIdFor(req);
+  } catch { return sessionIdFor(req); }
+};
 setInterval(() => playbackSessions.prune().catch(() => console.error('Playback cleanup failed')), 60000).unref();
 
 async function stopState(state) {
@@ -150,7 +167,13 @@ const extraMutatingPaths = new Set(['/api/start', '/api/playback-speed']);
 app.use(sameOriginRequests(APP_ORIGIN, extraMutatingPaths));
 app.use(express.json({ limit: '16kb' }));
 app.use('/api/auth', rateLimit({ maximum: 300, windowMs: 600000 }));
-app.use(['/api/library', '/api/plex', '/proxy'], rateLimit({ maximum: 1200, windowMs: 60000 }));
+// Every open page asks the link routes a few times a minute (a controlled screen about once a second), which must
+// not use up what thumbnails and browsing share: a household behind one address would be turned away, and a link
+// lost to the refusals.
+const LINK_PATHS = new Set(['/peer-link', '/screens', '/screens/leave']);
+const libraryLimit = rateLimit({ maximum: 1200, windowMs: 60000 });
+const linkLimit = rateLimit({ maximum: 6000, windowMs: 60000 });
+app.use(['/api/library', '/api/plex', '/proxy'], (req, res, next) => (LINK_PATHS.has(req.path) ? linkLimit : libraryLimit)(req, res, next));
 app.use(['/api/start'], rateLimit({ maximum: 20, windowMs: 60000 }));
 
 // Enable isolation where shared audio buffers need it: the player (canvas2), and the browse page, which holds
@@ -297,6 +320,13 @@ app.get('/api/auth/me', async (req, res) => {
 // that's guaranteed to fail before falling back.
 app.get(['/api/playback/direct-capable', '/api/plex/direct-capable'], (req, res) => {
   res.json({ capable: sourceFor(req).playback.directCapable(req) });
+});
+// Whether a stream for this item can be started part-way (Plex), and the video's length.
+app.get('/api/playback/start-offset', async (req, res) => {
+  const source = sourceFor(req);
+  const itemId = String(req.query.key || '');
+  if (!source.playback.startOffsetInfo || !source.isValidId(itemId)) return res.json({ supported: false });
+  try { res.json(await source.playback.startOffsetInfo(req, itemId)); } catch { res.json({ supported: false }); }
 });
 
 // Collect frontend tabs from all configured plugins.
@@ -694,11 +724,67 @@ library.get('/search', (req, res, next) => (req.query.q ? next() : res.status(40
   libraryRoute((lib, req) => lib.search(req.query.q)));
 library.get('/thumb', (req, res) => sourceFor(req).sendThumbnail(req, res));
 
+// A screen ID as the page sends it (see screen-id.js), or null.
+const validScreen = value => (typeof value === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(value) ? value : null);
+// Linking: one screen controls another of this account (a car's front screen driving its rear one, which needs no
+// touching): the controlled screen shows what the controller plays and follows it. See screen-positions.js.
+// { drive: true, target }: control that screen. { release: true, target }: let it go. { on: false }: this
+// screen stops being controlled.
+library.post('/peer-link', async (req, res) => {
+  const screen = screenFor(req);
+  if (!screen) return res.status(400).json({ error: 'screen required' });
+  res.set('Cache-Control', 'no-store');
+  const group = await syncGroupFor(req);
+  const { on, drive, release } = req.body || {};
+  const target = validScreen(req.body?.target);
+  if (on === false) { screenPositions.unlink(group, screen); return res.json({ ok: true }); }
+  if (release === true && target) { screenPositions.release(group, screen, target); return res.json({ ok: true }); }
+  if (drive === true && target) {
+    const result = screenPositions.drive(group, screen, target);
+    return result.ok ? res.json({ ok: true }) : res.status(409).json({ ok: false, reason: result.reason });
+  }
+  res.status(400).json({ error: 'drive, release or on required' });
+});
+// An open page says it is there and what to call it, so other screens of the account can list it to link to.
+library.post('/screens', async (req, res) => {
+  const screen = screenFor(req);
+  if (!screen) return res.status(400).json({ error: 'screen required' });
+  const { label, title, activity } = req.body || {};
+  screenPositions.seen(await syncGroupFor(req), screen, { label: typeof label === 'string' ? label : '', title: typeof title === 'string' ? title : '', activity });
+  res.set('Cache-Control', 'no-store').json({ ok: true });
+});
+// A page is closing (a beacon): its screen is gone in a few seconds, unless another page of it says it is open.
+library.post('/screens/leave', async (req, res) => {
+  const screen = screenFor(req);
+  if (screen) screenPositions.leaving(await syncGroupFor(req), screen);
+  res.status(204).end();
+});
+// The account's other open screens, to pick the one to control.
+library.get('/screens', async (req, res) => {
+  const screen = screenFor(req);
+  if (!screen) return res.status(400).json({ error: 'screen required' });
+  res.set('Cache-Control', 'no-store').json({ screens: screenPositions.others(await syncGroupFor(req), screen) });
+});
+// Every page asks this about every two seconds (a controlled screen about every second): is this screen controlled,
+// and by whom, with what the controller is playing (it may have moved on to another video, which this screen goes
+// to); and which screens does it control.
+library.get('/peer-link', async (req, res) => {
+  const screen = screenFor(req);
+  if (!screen) return res.status(400).json({ error: 'screen required' });
+  res.set('Cache-Control', 'no-store');
+  const group = await syncGroupFor(req);
+  const lead = screenPositions.follow(group, screen);
+  res.json({ ...(lead ? { linked: true, ...lead } : { linked: false }), controlling: screenPositions.controlling(group, screen) });
+});
+
 // Playback accounting uses /api/playback/usage; progress here is watch state only.
 library.post('/progress', async (req, res) => {
   const source = sourceFor(req);
   const { ratingKey, timeMs, state, durationMs } = req.body || {};
   if (!source.isValidId(String(ratingKey)) || !Number.isFinite(timeMs) || timeMs < 0) return res.status(400).json({ error: 'ratingKey and timeMs required' });
+  const group = await syncGroupFor(req);
+  // A screen playing music is not something to follow, and does not follow: it counts as not playing.
+  screenPositions.record(group, screenFor(req), { itemId: String(ratingKey), timeMs, state: req.body.music === true ? 'stopped' : state });
   try {
     // Heartbeats are the only point mid-stream where we hear from an active
     // viewer, so this is also where a quota that ran out *during* playback
@@ -740,6 +826,10 @@ app.get('/vendor/hls.mjs', (_req, res) => {
 if (process.env.NODE_ENV !== 'production') {
   const swapped = readFileSync('public/favicon.svg', 'utf8').replace(/#10254a|#ffc233/gi, color => (color.toLowerCase() === '#10254a' ? '#ffc233' : '#10254a'));
   app.get('/favicon.svg', (_req, res) => res.type('image/svg+xml').set('Cache-Control', 'no-cache').send(swapped));
+  // The home-screen icons get the same swap, so a development copy is told apart there too.
+  for (const name of ['apple-touch-icon', 'icon-192', 'icon-512']) {
+    app.get(`/${name}.png`, (_req, res) => res.set('Cache-Control', 'no-cache').sendFile(`public/${name}-dev.png`, { root: process.cwd() }));
+  }
 }
 
 // A plugin can supply another address for the pages' logo (getLogoUrl).
