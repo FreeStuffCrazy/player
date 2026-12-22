@@ -431,13 +431,32 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     } catch { /* the dashboard entry is a nicety */ }
   }
 
+  // Plex adds a play to the count every time it is told an item is watched, so the player tells it once per viewing:
+  // progress reports keep arriving (every few seconds, and on every pause or seek) all the way through the credits.
+  // Reporting an earlier place again (watching it again, or marking it unwatched) starts a new viewing.
+  const scrobbled = new Map();
+  const SCROBBLE_MEMORY_MS = 6 * 60 * 60 * 1000;
+  const scrobbleKey = (req, itemId) => `${tokenForRequest(req)}|${itemId}`;
+  function alreadyScrobbled(req, itemId) {
+    const at = scrobbled.get(scrobbleKey(req, itemId));
+    return at !== undefined && Date.now() - at < SCROBBLE_MEMORY_MS;
+  }
+  function rememberScrobbled(req, itemId) {
+    const now = Date.now();
+    for (const [key, at] of scrobbled) if (now - at >= SCROBBLE_MEMORY_MS) scrobbled.delete(key);
+    scrobbled.set(scrobbleKey(req, itemId), now);
+  }
+
   async function reportProgress(req, { itemId, timeMs, state, durationMs }) {
     const finished = localProgress.isFinished(Math.floor(timeMs), Number.isFinite(durationMs) ? Math.floor(durationMs) : 0, serverIdForRequest(req));
+    if (!finished) scrobbled.delete(scrobbleKey(req, itemId));
     // The state is the page's own. Past the watched point the item is marked watched below, but the stream is still
     // playing: a "stopped" here makes Plex end the transcode while the viewer is watching the credits.
     await reportTimeline(req, { itemId, timeMs, state, durationMs });
     if (finished) {
+      if (alreadyScrobbled(req, itemId)) return;
       await scrobbleToPlex(req, itemId, 'scrobble');
+      rememberScrobbled(req, itemId);
       const accountId = await accountIdForRequest(req);
       if (accountId) await recordFinishedEpisodeIfApplicable(accountId, itemId, tokenForRequest(req), urlForRequest(req), serverIdForRequest(req));
       return;
@@ -467,6 +486,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
         // Item lookup failed -- skip silently, same as other best-effort spots.
       }
     }
+    scrobbled.delete(scrobbleKey(req, itemId));
     await scrobbleToPlex(req, itemId, 'unscrobble');
   }
 
