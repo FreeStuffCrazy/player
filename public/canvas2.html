@@ -3,6 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="FreeStuffCrazy Player">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="theme-color" content="#10254a">
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <script src="/screen-id.js"></script>
   <title>FreeStuffCrazy Player</title>
@@ -230,6 +237,14 @@
       flex-shrink: 0;
     }
     #controls button:active { background: rgba(255,255,255,0.25); }
+    #controls button:disabled, #seekBar:disabled { opacity: .45; cursor: default; }
+    /* Link is on: this screen follows another. Followed: another screen follows this one, so it cannot follow back. */
+    #syncBtn[aria-pressed="true"] { background: #0878e6; }
+    #syncBtn.followed { background: rgba(8,120,230,0.35); box-shadow: inset 0 0 0 1px #0878e6; }
+    #syncText:not(:empty) { margin-left: 6px; font-weight: 600; }
+    #topBarRight #syncBtn { display: inline-flex; align-items: center; padding: 6px 10px; }
+    #topBarRight #syncBtn svg { width: 20px; height: 20px; }
+    #topBarRight #syncBtn[hidden] { display: none; }
     #controls .ico { width: 28px; height: 28px; }
     #playPauseBtn { width: 52px; height: 52px; font-size: 22px; }
     #playPauseBtn .spinner {
@@ -437,6 +452,7 @@
       <div id="topBarRight">
         <span id="quotaLabel"></span>
         <button id="fullscreenBtn" style="display:none" title="Hide the browser's own chrome">Fullscreen</button>
+        <button id="syncBtn" class="shortLabel" title="Link to the other screen" aria-label="Link to the other screen" aria-pressed="false"><span data-icon="link"></span><span id="syncText" class="label"></span></button>
         <div id="watchedControls">
           <button id="markWatchedBtn" class="shortLabel" aria-label="Mark watched" title="Mark watched"><span data-icon="check"></span><span class="label">&nbsp;Mark Watched</span></button>
           <button id="markUnwatchedBtn" class="shortLabel" aria-label="Mark unwatched" title="Mark unwatched"><span data-icon="back"></span><span class="label">&nbsp;Mark Unwatched</span></button>
@@ -602,6 +618,7 @@
     import { measureStartupQuality } from '/engine/startup-quality.js';
     import { QUALITY_STORAGE_KEY, describeQuality, readQualityPreference } from '/engine/quality-preference.js';
     import { setupFullscreenButton, isTeslaBrowser, looksLikeCarBrowser } from '/fullscreen.js';
+    import { startPresence, controlButton, watchLinks, stopBeingControlled } from '/link-picker.js';
     import { parseVtt, pickTrack, preferenceFor, readPreference, writePreference, createCaptionLayer } from '/captions.js';
     import { pickAudio, readAudioLanguage, writeAudioLanguage } from '/audio-preference.js';
     import { hydrateIcons, iconEl, iconSvg } from '/icons.js';
@@ -697,6 +714,10 @@
       let storage;
       try { storage = localStorage; } catch {}
       const isLive = urlParams.get('live') === '1';
+      // Sync has nothing to do for live TV or music (music turns it off again when a track loads).
+      document.getElementById('syncBtn').hidden = isLive || musicPage;
+      // While Link is on, this screen follows another and its own playback controls are off.
+      let syncLocked = false;
       // Lyrics of the track playing (music): the sets it has, the one shown, its lines, and the line lit now.
       const lyricState = { open: false, sets: [], index: 0, data: null, active: -1, els: [], loadedFor: null, userScrolledAt: 0 };
       // randomUUID exists only on secure pages; getRandomValues works everywhere.
@@ -816,7 +837,8 @@
       function recoverFromError() {
         if (leaving) return;
         const remaining = player.duration - player.clock.currentTime;
-        if (nextEpisode && Number.isFinite(remaining) && remaining <= NEAR_END_SECONDS) {
+        // (A screen that follows another goes to the next video when that one does, not on its own.)
+        if (nextEpisode && !syncLocked && Number.isFinite(remaining) && remaining <= NEAR_END_SECONDS) {
           hideBanner();
           startNextCountdown();
           return;
@@ -975,6 +997,8 @@
       // (the browse page cannot be shown inside the frame).
       function leavePlayer() {
         if (embedded) { window.parent.postMessage({ type: MUSIC_MESSAGE, event: 'minimize' }, location.origin); return; }
+        // Going back is leaving the link too: left on, the browse page would open the video again at once.
+        try { if (syncLinked) endSync(); } catch { /* not linked yet */ }
         // Tell the media server now that this is over, rather than leaving it to the page's unload to get through.
         if (!isLive && !watchStateJustChanged) reportProgress('stopped', { useBeacon: true });
         reportPlaybackState('stopped', { beacon: true, leave: true });
@@ -1374,8 +1398,11 @@
           setPinned(state !== 'playing');
           if (isLive) updateLiveLabel(state);
           queueMicrotask(() => reportPlaybackState(state === 'playing' ? 'playing' : state === 'ended' ? 'stopped' : 'paused'));
+          // Where this screen is is told as soon as it plays or pauses (and so after every seek), not at the next
+          // 10-second report: a screen linked to this one follows from it. (Early on, the page is not ready to say.)
+          if (!isLive && progressReady && (state === 'playing' || state === 'paused')) queueMicrotask(() => { try { reportProgress(state); } catch { /* not ready yet */ } });
           if (isLive && state === 'error') scheduleLiveReconnect();
-          if (!isLive && state === 'ended') startNextCountdown();
+          if (!isLive && state === 'ended' && !syncLocked) startNextCountdown();
           else if (state !== 'ended') leaveNextCountdown();
           if (!isLive && state === 'error' && !vodLoading) recoverFromError();
           if (state === 'error' && lastCanvasStats) {
@@ -1417,10 +1444,10 @@
           if (mediaActionLog.length > 12) mediaActionLog.shift();
         },
         actions: {
-          play: () => { if (!showingStillImage && !streamLimitHandled && !quotaExceededHandled) player.play(); },
-          pause: () => { player.pause(); if (!isLive) reportProgress('paused'); },
-          seekBy: (seconds) => player.seek(player.clock.currentTime + seconds),
-          seekTo: (seconds) => player.seek(seconds),
+          play: () => { if (!syncLocked && !showingStillImage && !streamLimitHandled && !quotaExceededHandled) player.play(); },
+          pause: () => { if (syncLocked) return; player.pause(); if (!isLive) reportProgress('paused'); },
+          seekBy: async (seconds) => { if (syncLocked) return; await player.seek(player.clock.currentTime + seconds); if (!isLive) reportProgress(player.state === 'paused' ? 'paused' : 'playing'); },
+          seekTo: async (seconds) => { if (syncLocked) return; await player.seek(seconds); if (!isLive) reportProgress(player.state === 'paused' ? 'paused' : 'playing'); },
           // Next and Previous mean tracks while music plays (see media-session.js).
           // Through the on-screen buttons, so a press on the wheel shows the same spinner (and is ignored while one is working).
           nextTrack: () => { if (!isMusic) return false; nextTrackBtn.click(); return true; },
@@ -2095,7 +2122,7 @@
           const ms = Math.round(trackDuration * 1000);
           fetch('/api/library/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-            body: JSON.stringify({ ratingKey: finished.key, timeMs: plan.leftAtMs ?? ms, state: 'stopped', durationMs: ms, device: deviceKind }),
+            body: JSON.stringify({ ratingKey: finished.key, timeMs: plan.leftAtMs ?? ms, state: 'stopped', durationMs: ms, device: deviceKind, music: true }),
           }).catch(() => {});
         }
         // (Its stream was replaced when this one's started, so there is nothing to release.)
@@ -2293,7 +2320,7 @@
         skipIntroBtn.hidden = !(introRange && Number.isFinite(at) && at >= introRange.start && at < introRange.end - 1);
       }
       skipIntroBtn.addEventListener('click', () => {
-        if (!introRange) return;
+        if (!introRange || syncLocked) return;
         skipIntroBtn.hidden = true;
         void player.seek(introRange.end);
       });
@@ -2351,7 +2378,7 @@
         carryBrowseView(location.search, target.searchParams, { keepSeason: false });
         (leavesFrame ? window.parent.location : location).replace(target);
       }
-      playNextBtn.addEventListener('click', () => playNextEpisode());
+      playNextBtn.addEventListener('click', () => { if (!syncLocked) playNextEpisode(); });
       cancelNextBtn.addEventListener('click', cancelNextCountdown);
 
       // What the screen, the bar and the media controls show for the track playing now.
@@ -2391,6 +2418,7 @@
         playNextBtn.hidden = true;
         // A music player: no picture to fade the controls from, no 30-second skips.
         document.getElementById('back30').style.display = 'none';
+        document.getElementById('syncBtn').hidden = true;
         document.getElementById('fwd30').style.display = 'none';
         document.getElementById('watchedControls').style.display = 'none';
         keepControlsUp = true;
@@ -2537,6 +2565,9 @@
       // say so in its user agent).
       const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
       let reportInFlight = false;
+      let queuedReport = null; // the latest report asked for while another was on its way
+      // The clock is not where the viewer was until the resume has been applied: a report before then would save 0.
+      let progressReady = false;
       function reportProgress(state, { useBeacon = false } = {}) {
         if (!itemKey) return;
         const timeMs = Math.round(player.clock.currentTime * 1000);
@@ -2546,11 +2577,12 @@
         // saving a place further along than where the viewer left.
         // (A jump back of more than two seconds is a skip back, so it goes too.)
         if (state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) return;
-        if (!useBeacon && reportInFlight) return;
+        // One report at a time; a newer one asked for meanwhile goes when this is done, not lost.
+        if (!useBeacon && reportInFlight) { queuedReport = state; return; }
         lastReportedMs = timeMs;
         lastReportedState = state;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
-        const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind };
+        const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind, ...(isMusic ? { music: true } : {}) };
         if (useBeacon && navigator.sendBeacon) {
           navigator.sendBeacon('/api/library/progress', new Blob([JSON.stringify(body)], { type: 'application/json' }));
         } else {
@@ -2567,7 +2599,10 @@
               if (data?.code === 'QUOTA_EXCEEDED') handleQuotaExceeded(data.resetAt);
             })
             .catch(() => {})
-            .finally(() => { reportInFlight = false; });
+            .finally(() => {
+              reportInFlight = false;
+              if (queuedReport) { const next = queuedReport; queuedReport = null; try { reportProgress(next); } catch { /* the next timer one will do */ } }
+            });
         }
       }
       // Keep the address in step with playback, so a browser reload resumes where
@@ -2759,20 +2794,31 @@
         const readAheadMaxBytes = !queueData && isMcu3() ? MCU3_READ_AHEAD_MAX_BYTES : undefined;
         const readAheadParallelism = queueData ? MUSIC_READ_AHEAD_PARALLELISM : undefined;
         const startTime = resumeSeconds;
+        // Safari cannot be trusted to jump to the middle of a stream (it fetches everything before it first, and the
+        // video never gets going), so where the server can start a stream part-way (Plex) a resume starts it there,
+        // and so does any long jump (see StandardPlayer.seek).
+        let offsetStart = null;
+        if (selection.mode === 'standard' && !isLive && !queueData && resumeSeconds > 5 && video.canPlayType('application/vnd.apple.mpegurl')) {
+          offsetStart = await fetch(`/api/playback/start-offset?key=${encodeURIComponent(itemKey)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+          if (!offsetStart?.supported) offsetStart = null;
+        }
+        const startingAt = extra => seconds => startUrl + extra + (seconds > 0 ? `&offset=${Math.floor(seconds)}` : '');
+        const offsetOptions = extra => (offsetStart ? { startOffset: Math.floor(resumeSeconds), fullDuration: offsetStart.durationSec || 0, urlForOffset: startingAt(extra) } : {});
         // Say so rather than leave the spinner running when the stream never starts.
         const failedToStart = (error) => {
           showBanner('Playback could not start. Tap to try again.', { persist: true, onClick: () => location.reload() });
           return error;
         };
         try {
-          await player.load(startUrl + (directAttempt ? '&direct=1' : ''), { direct: directAttempt, readAheadSeconds, readAheadMaxBytes, readAheadParallelism, startTime });
+          const extra = directAttempt ? '&direct=1' : '';
+          await player.load(startingAt(extra)(offsetStart ? resumeSeconds : 0), { direct: directAttempt, readAheadSeconds, readAheadMaxBytes, readAheadParallelism, startTime, ...offsetOptions(extra) });
         } catch (error) {
           if (await rejectBlockedPlayback(error)) return;
           if (!directAttempt) throw failedToStart(error);
           directAttempt = false;
           showBanner('Direct connection unavailable — using server relay');
           waitingForServer = false; // that banner replaced the waiting one; the relay may have its own wait to show
-          try { await player.load(startUrl, { readAheadSeconds, readAheadMaxBytes, readAheadParallelism, startTime }); }
+          try { await player.load(startingAt('')(offsetStart ? resumeSeconds : 0), { readAheadSeconds, readAheadMaxBytes, readAheadParallelism, startTime, ...offsetOptions('') }); }
           catch (fallbackError) {
             if (await rejectBlockedPlayback(fallbackError)) return;
             throw failedToStart(fallbackError);
@@ -2796,6 +2842,7 @@
         if (!isMusic && !urlParams.has('queue')) {
           showBanner(`Resuming at ${fmtTime(resumeSeconds)} — tap to start from the beginning`, {
             onClick: async () => {
+              if (syncLocked) return; // a linked screen goes where the other screen goes
               hideBanner();
               lastReportedMs = -1; // allow forward reports again after seeking back past the old mark
               await player.seek(0);
@@ -2804,6 +2851,7 @@
         }
       }
 
+      progressReady = true;
       if (isLive && !showingStillImage) updateLiveLabel(player.state);
       else if (!isLive) timeLabel.textContent = `${fmtTime(player.clock.currentTime)} / ${fmtTime(player.duration)}`;
       log('loaded, autoplaying…');
@@ -2841,7 +2889,7 @@
       } catch { /* readout is best-effort; playback itself doesn't depend on it */ }
 
       playPauseBtn.addEventListener('click', () => {
-        if (showingStillImage || streamLimitHandled) return;
+        if (syncLocked || showingStillImage || streamLimitHandled) return;
         if (player.state === 'playing') {
           player.pause();
           reportProgress('paused');
@@ -2909,16 +2957,260 @@
           restartSoundBtn.disabled = false;
         }
       });
+      // A move is reported at once, not at the next 10-second report, so another screen asking where this one
+      // is (see Sync) is not told a place from before the move.
+      function seekAndReport(seconds) {
+        if (syncLocked) return Promise.resolve();
+        return player.seek(seconds).then(() => {
+          if (!isLive && player.state !== 'ended') reportProgress(player.state === 'paused' ? 'paused' : 'playing');
+        });
+      }
       document.getElementById('back30').addEventListener('click', () => {
-        player.seek(player.clock.currentTime - 30);
+        seekAndReport(player.clock.currentTime - 30);
       });
       document.getElementById('fwd30').addEventListener('click', () => {
-        player.seek(player.clock.currentTime + 30);
+        seekAndReport(player.clock.currentTime + 30);
       });
       seekBar.addEventListener('mousedown', () => { userScrubbing = true; });
       seekBar.addEventListener('change', () => {
         userScrubbing = false;
-        player.seek(Number(seekBar.value));
+        seekAndReport(Number(seekBar.value));
+      });
+
+      // ---- Link: one screen controls another ----
+      // The Link button picks another screen of this account to control (a car's front screen driving the rear one).
+      // A screen that is controlled needs no touching: this page notices, goes to where the controller is, then
+      // pauses, plays and moves with it, and its own controls are off. With nothing playing on the controller it
+      // goes to the waiting page (the browse page) until the controller plays something.
+      // The server holds the links (screen-positions.js): a controlled screen cannot control another, and with more
+      // screens than two they all follow the one that controls them.
+      const syncBtn = document.getElementById('syncBtn');
+      syncBtn.hidden = isLive || musicPage || isMusic || !itemKey;
+      // Say this screen is open and what it plays, so another can list it to link to (not music, which is never followed).
+      if (!embedded && !musicPage && !isLive) startPresence(() => document.getElementById('titleDisplay')?.textContent?.trim() || 'a video');
+      // How long a seek takes to be playing again (seconds). A seek ends when the stream has restarted, but the
+      // picture and sound only carry on once enough is buffered, and the other screen does not wait for that.
+      // Learnt as Link is used (and kept for next time): it is the distance to aim ahead of the other screen.
+      // Only one screen's sound is heard, so the other screen's picture has to match it: past about a tenth of a
+      // second the lips are seen to be off, so aligning goes on until it is within a few hundredths.
+      const SYNC_LATENCY_KEY = 'syncSeekLatency';
+      const SYNC_TOLERANCE = 0.06; // aligning goes on until within this many seconds
+      const SYNC_RESYNC = 0.3; // a linked screen that has drifted further than this is aligned again
+      const SYNC_ATTEMPTS = 6;
+      // The standard player (the video element, as in Safari on a phone) stalls for about a second after every seek,
+      // so seeking again and again never catches up. It jumps only when far out, then runs a little faster or slower
+      // until it has closed the gap.
+      // Safari also lands a seek on the start of a segment, often several seconds short, so it jumps only when far
+      // out and not again for a while: after that the speed does the rest.
+      const STANDARD_SEEK_OVER = 12; // seconds out before it jumps
+      const STANDARD_SEEK_AGAIN_MS = 30000; // and not again for this long
+      const STANDARD_SEEK_AHEAD = 6; // seconds to aim ahead of the controller when it does, for where it lands
+      const STANDARD_MAX_RATE = 0.25; // how much faster or slower than normal it may run
+      let standardSeekedAt = -Infinity;
+      const SYNC_POLL_MS = 1000;
+      const SYNC_LOST_AFTER = 10; // polls in a row that got no answer
+      let syncLatency = 1;
+      try { const kept = Number(storage?.getItem(SYNC_LATENCY_KEY)); if (kept > 0 && kept <= 5) syncLatency = kept; } catch { /* the first guess will do */ }
+      let syncLinked = false;
+      let syncTimer = null;
+      let syncBusy = false;
+      let syncMisses = 0;
+      let syncAway = 0; // polls in a row that found the other screen between videos
+      const SYNC_WAIT_AFTER = 2; // ...before this screen goes to the waiting page
+      // What belongs to one video (the next page gets its own); the rest (quality, where Browse returns to) is kept.
+      const ITEM_PARAMS = ['key', 'resume', 'paused', 'playback', 'name', 'subtitle', 'cc', 'audio', 'src', 'videoQueue', 'queue', 'recovery', 'live'];
+
+      function setSyncLocked(on) {
+        syncLocked = on;
+        for (const el of [document.getElementById('back30'), document.getElementById('fwd30'), playPauseBtn, seekBar, skipIntroBtn, playNextBtn]) if (el) el.disabled = on;
+        syncBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        setSyncTitle();
+      }
+      let syncControlling = [];
+      let syncControlledBy = '';
+      function setSyncTitle(note) {
+        const text = note || (syncLinked ? `Controlled by ${syncControlledBy || 'another screen'}. Tap to unlink`
+          : syncControlling.length ? `Controlling ${syncControlling.map(s => s.label).join(', ')}. Tap to change`
+            : 'Control another screen: it shows what this one plays');
+        syncBtn.title = text;
+        syncBtn.setAttribute('aria-label', text);
+        syncBtn.setAttribute('aria-pressed', syncLinked || syncControlling.length ? 'true' : 'false');
+        syncBtn.classList.toggle('followed', !syncLinked && syncControlling.length > 0);
+        // Said in words as well, so it is plain which screen controls and which is controlled.
+        document.getElementById('syncText').textContent = note ? '' : syncLinked ? 'Linked' : syncControlling.length === 1 ? `Controlling ${syncControlling[0].label}` : syncControlling.length ? `Controlling ${syncControlling.length} screens` : '';
+      }
+      // The Canvas player says whether it wants to be playing, and whether it is seeking; the standard player (Safari on
+      // a phone) is the video element, which says so itself.
+      const playerWantsPlay = () => (typeof player.wantsPlayback === 'boolean' ? player.wantsPlayback : !video.paused && !video.ended);
+      // (The video element's own "seeking" is not asked: Safari on a phone leaves the first seek pending until someone
+      // taps play, and waiting on it would mean never trying to start.)
+      const playerSeeking = () => (typeof player.seeking === 'boolean' ? player.seeking : false);
+
+      // Until playback has carried on from a seek (or the wait runs out).
+      async function playbackSettled(timeoutMs = 10000) {
+        const until = performance.now() + timeoutMs;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        while (player.state === 'buffering' && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 40));
+      }
+
+      // Go to where the other screen is, and keep adjusting until within SYNC_TOLERANCE. `peer` is where it was
+      // `knownAt` (a performance.now() time). Resolves with how far ahead (+) or behind (-) this screen ended up.
+      async function alignTo(peer, knownAt) {
+        const playing = peer.state === 'playing';
+        const peerNow = () => peer.timeMs / 1000 + (playing ? (performance.now() - knownAt) / 1000 : 0);
+        let drift = 0;
+        // Aim ahead by what a seek takes, then see where playback really is and go again if it is out. (Once the
+        // first go has loaded what follows, the next ones are within what is buffered: quick, and the drift small.)
+        for (let attempt = 0; attempt < SYNC_ATTEMPTS && syncLinked; attempt++) {
+          await player.seek(peerNow() + (playing ? syncLatency : 0));
+          await playbackSettled();
+          // (A paused screen's clock does not move, so there is nothing to line up beyond going to the place.)
+          if (!playing || player.state !== 'playing') { drift = 0; break; }
+          drift = player.clock.currentTime - peerNow(); // positive: ahead of the other screen
+          if (Math.abs(drift) < SYNC_TOLERANCE) break;
+          // The aim was off by the drift, so a seek really took that much less (or more) than thought.
+          syncLatency = Math.min(5, Math.max(0, syncLatency - drift));
+        }
+        try { storage?.setItem(SYNC_LATENCY_KEY, String(syncLatency)); } catch { /* only a head start for next time */ }
+        return drift;
+      }
+
+      function endSync(message, { tellServer = true } = {}) {
+        if (!syncLinked) return;
+        syncLinked = false;
+        clearInterval(syncTimer);
+        syncTimer = null;
+        setSyncLocked(false);
+        if (video.playbackRate !== 1) video.playbackRate = 1;
+        if (tellServer) stopBeingControlled().catch(() => {});
+        if (message) showBanner(message);
+      }
+
+      // The controller is playing another video: open it here, at the place it is, paused if it is. The server still
+      // has this screen linked, and the new page picks that up at once.
+      function followToVideo(peer, there) {
+        const params = new URLSearchParams(location.search);
+        for (const name of ITEM_PARAMS) params.delete(name);
+        params.set('key', String(peer.itemId));
+        params.set('resume', String(Math.max(0, Math.floor(there))));
+        if (peer.state === 'paused') params.set('paused', '1');
+        if (canvasForLink()) params.set('playback', 'canvas');
+        clearInterval(syncTimer);
+        syncTimer = null;
+        // (Replacing this page in the history: Back from the new video would only lead here, and back again.)
+        location.replace(`/canvas2?${params}`);
+      }
+
+      // Once a second: where is the other screen, and is this one with it?
+      async function syncTick() {
+        if (!syncLinked || syncBusy) return;
+        syncBusy = true;
+        try {
+          const sentAt = performance.now();
+          const res = await fetch('/api/library/peer-link', { cache: 'no-store' });
+          if (!syncLinked) return;
+          if (!res.ok) { if (++syncMisses >= SYNC_LOST_AFTER) endSync('Lost contact with the other screen. Link is off', { tellServer: false }); return; }
+          syncMisses = 0;
+          const peer = await res.json();
+          if (!peer?.linked) { endSync('The other screen let go, so Link is off', { tellServer: false }); return; }
+          syncControlledBy = peer.by?.label || '';
+          // Busy catching up with a move of its own: look again next time.
+          if (player.state === 'buffering' || playerSeeking()) return;
+          // The controller has nothing playing (none yet, or it is between videos): this screen goes to the waiting
+          // page, which opens what the controller plays next, however long that takes (the Link button there ends the wait).
+          if (peer.waiting || peer.gone) {
+            if (++syncAway >= (peer.waiting ? 1 : SYNC_WAIT_AFTER)) { clearInterval(syncTimer); location.replace('/browse'); }
+            return;
+          }
+          syncAway = 0;
+          const knownAt = (sentAt + performance.now()) / 2;
+          const there = peer.timeMs / 1000 + (peer.state === 'playing' ? (performance.now() - knownAt) / 1000 : 0);
+          // The controller is on another video: go there.
+          if (String(peer.itemId) !== String(itemKey)) { followToVideo(peer, there); return; }
+          if (peer.state === 'paused') {
+            if (video.playbackRate !== 1) video.playbackRate = 1;
+            if (playerWantsPlay()) player.pause();
+            if (Math.abs(player.clock.currentTime - there) > 0.1) { await player.seek(there); await playbackSettled(); }
+            return;
+          }
+          if (typeof player.seeking !== 'boolean') {
+            // The video element: jump when far out, otherwise nudge its speed.
+            if (!playerWantsPlay()) { await player.play(); return; }
+            const out = player.clock.currentTime - there; // positive: ahead of the controller
+            if (Math.abs(out) > STANDARD_SEEK_OVER && performance.now() - standardSeekedAt > STANDARD_SEEK_AGAIN_MS) {
+              standardSeekedAt = performance.now();
+              await player.seek(there + STANDARD_SEEK_AHEAD);
+              return;
+            }
+            const rate = Math.abs(out) < SYNC_TOLERANCE ? 1 : Math.min(1 + STANDARD_MAX_RATE, Math.max(1 - STANDARD_MAX_RATE, 1 - out / 6));
+            if (Math.abs(video.playbackRate - rate) > 0.005) video.playbackRate = rate;
+            return;
+          }
+          if (!playerWantsPlay()) await player.play();
+          const off = player.clock.currentTime - there;
+          if (syncLinked && Math.abs(off) > SYNC_RESYNC) await alignTo(peer, knownAt);
+        } catch (err) {
+          log(`link poll failed: ${err.message}`);
+        } finally {
+          syncBusy = false;
+        }
+      }
+
+      // A linked screen plays with the Canvas player when it can (it needs HTTPS): the video element cannot be placed
+      // exactly (its speed cannot be raised past what the server supplies, so it falls behind and stays there), while
+      // Canvas holds within a few hundredths of a second. Where Canvas is not possible the screen stays as it is.
+      const canvasForLink = () => !support.canvasError && !isLive && !isMusic && !musicPage;
+
+      // Another screen has taken control of this one (the server says so): follow it from here on.
+      function adoptLink(peer) {
+        if (syncLinked || syncBusy) return;
+        // On the video element and able to do better: start again with the Canvas player, where the controller is.
+        if (selection.mode === 'standard' && canvasForLink() && peer.itemId) {
+          const params = new URLSearchParams(location.search);
+          for (const name of ITEM_PARAMS) params.delete(name);
+          params.set('key', String(peer.itemId));
+          params.set('resume', String(Math.max(0, Math.floor((peer.timeMs || 0) / 1000))));
+          if (peer.state === 'paused') params.set('paused', '1');
+          params.set('playback', 'canvas');
+          location.replace(`/canvas2?${params}`);
+          return;
+        }
+        syncLinked = true;
+        syncMisses = 0;
+        syncAway = 0;
+        syncControlledBy = peer.by?.label || '';
+        setSyncLocked(true);
+        showBanner(`Controlled by ${syncControlledBy || 'another screen'}. Controls follow that screen`);
+        syncTimer = setInterval(syncTick, SYNC_POLL_MS);
+        syncTick();
+      }
+
+      // The button: let go of the screen that controls this one, or pick a screen to control.
+      const linkControl = controlButton(syncBtn, {
+        refresh: () => links.poll(),
+        onBlocked: () => {
+          if (!syncLinked) return false;
+          ignoreLinksUntil = performance.now() + 3000; // a poll already on its way may still say linked
+          endSync('Link is off');
+          return true;
+        },
+        onRender: (list, note) => { syncControlling = list; setSyncTitle(note); },
+      });
+      // Every couple of seconds, is another screen controlling this one (or has it let go)?
+      // (Not in the music player held by the browse page, which is not a screen of its own.)
+      let ignoreLinksUntil = 0;
+      // Arriving by the browser's Back (or a swipe) is leaving the link, not going on with it.
+      let cameBack = performance.getEntriesByType?.('navigation')?.[0]?.type === 'back_forward';
+      window.addEventListener('pageshow', ev => { if (ev.persisted) cameBack = true; });
+      const links = embedded ? { poll() {} } : watchLinks(data => {
+        linkControl.render(data.controlling || []);
+        if (cameBack && data.linked) { cameBack = false; ignoreLinksUntil = performance.now() + 3000; stopBeingControlled().catch(() => {}); return; }
+        cameBack = false;
+        if (data.linked && !syncLinked && performance.now() >= ignoreLinksUntil) {
+          // Music and live TV cannot be followed: this screen goes to the waiting page, which opens what is played.
+          if (isLive || isMusic || musicPage) { location.replace('/browse'); return; }
+          adoptLink(data);
+        }
       });
     }
 

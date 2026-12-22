@@ -1,0 +1,14 @@
+{
+  "name": "FreeStuffCrazy Player",
+  "short_name": "FreeStuffCrazy Player",
+  "description": "Play your own media server's library.",
+  "start_url": "/browse",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#10254a",
+  "theme_color": "#10254a",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

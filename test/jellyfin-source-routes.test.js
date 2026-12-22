@@ -428,6 +428,60 @@ test('the one admin is the Jellyfin user named by both ID and username, whatever
   }
 });
 
+test('two people signed in to one Jellyfin server never see or control each other\'s screens', async () => {
+  const sam = await session();
+  // A second person on the same server (sign-in is rate limited by now, so their session is made from the first).
+  const sealer = createCookieSealer(SECRET);
+  const { exp, ...held } = sealer.open('session', decodeURIComponent(sam.split('=')[1]));
+  held.creds.jellyfin = { ...held.creds.jellyfin, userId: KID, name: 'Kid', accessToken: 'jf-token-kid' };
+  jellyfin.tokenUsers.set('jf-token-kid', { Id: KID, Name: 'Kid' });
+  const kid = `freeStuffCrazyPlayerSession=${encodeURIComponent(sealer.seal('session', held, 3600000))}`;
+  assert.equal((await request('/api/auth/me', { cookie: kid })).json.title, 'Kid');
+  const A = 'sam-screen-front-0001', B = 'sam-screen-rear-00002', C = 'kid-screen-0000003';
+  const say = (cookie, screen, label) => request(`/api/library/screens?screen=${screen}`, { method: 'POST', cookie, body: { label, title: '', activity: 'browsing' } });
+  assert.equal((await say(sam, A, 'Sam front')).status, 200);
+  assert.equal((await say(sam, B, 'Sam rear')).status, 200);
+  assert.equal((await say(kid, C, 'Kid phone')).status, 200);
+
+  // Each sees only their own other screens.
+  assert.deepEqual((await request(`/api/library/screens?screen=${A}`, { cookie: sam })).json.screens.map(screen => screen.id), [B]);
+  assert.deepEqual((await request(`/api/library/screens?screen=${C}`, { cookie: kid })).json.screens, []);
+
+  // Neither can control the other's, even knowing the screen ID.
+  const drive = (cookie, screen, target) => request(`/api/library/peer-link?screen=${screen}`, { method: 'POST', cookie, body: { drive: true, target } });
+  assert.equal((await drive(kid, C, A)).status, 409);
+  assert.equal((await drive(sam, A, C)).status, 409);
+  assert.equal((await drive(sam, A, B)).status, 200, 'but a person controls their own');
+
+  // Only the one controlled is told, and the other person sees nothing of it.
+  const asked = (cookie, screen) => request(`/api/library/peer-link?screen=${screen}`, { cookie }).then(response => response.json);
+  assert.equal((await asked(sam, B)).linked, true);
+  assert.deepEqual((await asked(sam, A)).controlling.map(screen => screen.id), [B]);
+  assert.deepEqual(await asked(kid, C), { linked: false, controlling: [] });
+  // Nor can one let go of the other's.
+  await request(`/api/library/peer-link?screen=${C}`, { method: 'POST', cookie: kid, body: { release: true, target: B } });
+  assert.equal((await asked(sam, B)).linked, true);
+
+  // Signed out, or from another site, none of it works.
+  assert.equal((await request(`/api/library/screens?screen=${A}`)).status, 401);
+  assert.equal((await request(`/api/library/peer-link?screen=${A}`, { method: 'POST', body: { on: false } })).status, 401);
+  const foreign = await new Promise((resolve, reject) => {
+    const socket = new Socket();
+    socket.encrypted = true;
+    const req = new IncomingMessage(socket);
+    req.url = `/api/library/peer-link?screen=${B}`; req.method = 'POST';
+    const payload = JSON.stringify({ on: false });
+    req.headers = { host: 'dash.example', origin: 'https://evil.example', cookie: sam, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) };
+    const res = new ServerResponse(req);
+    res.write = () => true;
+    res.end = () => { resolve(res.statusCode); res.emit('finish'); return res; };
+    app.handle(req, res, reject);
+    req.push(payload); req.push(null);
+  });
+  assert.equal(foreign, 403);
+  assert.equal((await asked(sam, B)).linked, true, 'still linked');
+});
+
 test('a master playlist that lists Trickplay thumbnails still plays, and anything else unknown in it is still refused', async () => {
   const cookie = await session();
   const trickplay = `#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=12345,RESOLUTION=320x180,CODECS="jpeg",URI="Trickplay/320/tiles.m3u8?MediaSourceId=${MOVIE}&ApiKey=jf-token"\n`;

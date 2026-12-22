@@ -15,7 +15,7 @@ function watchdog(recovery = false) {
   const banners = [];
   const context = {
     performance: { now: () => now },
-    isLive: false, downgrading: false, currentQuality: 'low',
+    isLive: false, syncLocked: false, downgrading: false, currentQuality: 'low',
     urlParams: new URLSearchParams(typeof recovery === 'string' ? recovery : recovery ? 'recovery=1' : ''),
     downgradeQuality: () => false,
     reloadPlayback: (...args) => reloads.push(args),
@@ -73,7 +73,7 @@ function errorRecovery({ directAttempt = false, recentlyRecovered = false, posit
   const calls = { reloads: [], banners: [], proxy: 0, countdowns: 0, hidden: 0 };
   const context = {
     window: { addEventListener: (name, fn) => { listeners[name] = fn; } },
-    directAttempt, currentQuality: 'high',
+    directAttempt, syncLocked: false, currentQuality: 'high',
     recentlyRecovered: () => recentlyRecovered,
     fallbackToProxy: () => { calls.proxy += 1; },
     reloadPlayback: (...args) => calls.reloads.push(args),

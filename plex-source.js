@@ -296,6 +296,11 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
       ? plexMusicParams(`/library/metadata/${itemId}`, sessionId, qualityTierFor(req.query.quality), { sourceRate: req.query.rate === 'source' })
       : plexTranscodeParams(`/library/metadata/${itemId}`, sessionId, qualityTierFor(req.query.quality), burn ? subtitle : null, audio);
 
+    // Where to start (seconds into the video): Plex begins the stream there, so a player that cannot jump to the middle
+    // of a stream (Safari) need not. Its playlist then counts from that point.
+    const startAt = Number(req.query.offset);
+    if (kind === 'video' && Number.isFinite(startAt) && startAt > 0 && startAt < 86400) params.set('offset', String(Math.floor(startAt)));
+
     const decisionRes = await fetch(`${plexUrl}/${kind}/:/transcode/universal/decision?${params}`, {
       headers: { ...plexHeaders(token, req), Accept: 'application/json' },
       signal: AbortSignal.timeout(15000), redirect: 'error',
@@ -786,6 +791,12 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
       stop: stopTranscode,
       // Whether the browser could fetch media straight from this server.
       directCapable: req => !!directPlexOrigin(plexAuth.getSessionPlexUrl(req) || owner.url),
+      // Whether a stream can be asked to start part-way (?offset=), and how long the video is, for a player that
+      // needs to know where in it that stream's clock begins.
+      startOffsetInfo: async (req, itemId) => {
+        const details = await libraryForRequest(req).itemDetails(itemId);
+        return { supported: true, durationSec: details?.durationMs ? details.durationMs / 1000 : 0 };
+      },
       // The media origin the player page may load from directly, if any.
       mediaOrigin: req => directTokenForRequest(req) ? urlForRequest(req) : '',
     },

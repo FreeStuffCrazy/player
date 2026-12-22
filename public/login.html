@@ -3,6 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="FreeStuffCrazy Player">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="theme-color" content="#10254a">
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FreeStuffCrazy Player — sign in</title>
   <style>
@@ -98,6 +105,13 @@
     #linkStep { display: none; }
     #linkStep p { margin: 12px 0; }
     #linkQr { width: min(222px, 60vw); height: auto; image-rendering: pixelated; }
+    #plexLinkAnchor { color: #ffc233; text-decoration: underline; }
+    #linkCodeRow { display: flex; align-items: stretch; justify-content: center; gap: 10px; margin: 6px 0 18px; }
+    #linkCodeRow #linkCode { margin: 0; }
+    #copyLinkCode { width: 64px; background: #1c1c1c; color: #eee; border: 1px solid #444; border-radius: 8px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+    #copyLinkCode:active { background: #2a2a2a; }
+    #copyLinkCode.done { color: #7fd99a; border-color: #7fd99a; }
+    #copyLinkCode svg { width: 28px; height: 28px; }
     #linkCode, #jellyfinCode {
       font-size: 36px; font-weight: 700; letter-spacing: 6px; font-family: ui-monospace, monospace;
       background: #1c1c1c; border: 1px solid #444; border-radius: 8px;
@@ -151,8 +165,11 @@
         <p>Scan with your phone to sign in with Plex.</p>
         <img id="linkQr" alt="QR code to link this player to Plex">
       </div>
-      <p>Or go to <strong>plex.tv/link</strong> and enter this code.</p>
-      <div id="linkCode"></div>
+      <p>Or go to <a id="plexLinkAnchor" href="https://plex.tv/link" target="_blank" rel="noopener noreferrer"><strong>plex.tv/link</strong></a> and enter this code.</p>
+      <div id="linkCodeRow">
+        <div id="linkCode"></div>
+        <button type="button" id="copyLinkCode" title="Copy code" aria-label="Copy code"></button>
+      </div>
       <button type="button" class="textButton plexBack">Back</button>
     </div>
     <div id="userPicker">
@@ -644,6 +661,48 @@
         if (quiet) { rememberServer(null); showServerPicker(pinId, servers); }
       }
     }
+
+    // Copy the code. The clipboard API needs a secure page, so a plain-http one (a car's browser) falls back to the
+    // old way, and failing both the code is selected for the viewer to copy.
+    const copyBtn = document.getElementById('copyLinkCode');
+    const showCopyIcon = name => copyBtn.replaceChildren(iconEl(name));
+    showCopyIcon('copy');
+    let copyTimer = null;
+    copyBtn.addEventListener('click', async () => {
+      const code = linkCode.textContent.trim();
+      let copied = false;
+      try { await navigator.clipboard.writeText(code); copied = true; } catch { /* the old way, next */ }
+      if (!copied) {
+        try {
+          const field = document.createElement('textarea');
+          field.value = code;
+          field.setAttribute('readonly', '');
+          field.style.position = 'fixed';
+          field.style.opacity = '0';
+          document.body.append(field);
+          field.select();
+          copied = document.execCommand('copy');
+          field.remove();
+        } catch { /* selected below */ }
+      }
+      if (!copied) {
+        const range = document.createRange();
+        range.selectNodeContents(linkCode);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }
+      // A tick says it is copied; if not, the code is selected and the viewer copies it.
+      showCopyIcon(copied ? 'check' : 'copy');
+      copyBtn.classList.toggle('done', copied);
+      const note = copied ? 'Code copied' : 'Select the code and copy it';
+      setStatus(note);
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        showCopyIcon('copy');
+        copyBtn.classList.remove('done');
+        if (statusEl.textContent === note) setStatus('Waiting for Plex sign-in…'); // unless something else has been said since
+      }, 2500);
+    });
 
     signInBtn.addEventListener('click', async () => {
       signInBtn.disabled = true;

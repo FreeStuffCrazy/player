@@ -48,6 +48,82 @@ test('native HLS loading, seeking, autoplay prompt, and disposal', async () => {
   assert.equal(player.liveAbort.signal.aborted, true);
 });
 
+function nativeVideo() {
+  const video = new Video();
+  video.canPlayType = () => 'probably';
+  video.src = '';
+  Object.defineProperty(video, 'src', { set() { queueMicrotask(() => video.dispatchEvent(new Event('loadedmetadata'))); }, get() { return ''; } });
+  return video;
+}
+
+test('a stream started part-way counts from there, and the clock the page sees is the video\'s', async () => {
+  const video = nativeVideo();
+  video.duration = 20; // a stream asked to start at 20 s of a 40 s video is 20 s long
+  const player = new StandardPlayer({ video });
+  try {
+    await player.load('/api/start?offset=20', { startOffset: 20, fullDuration: 40, urlForOffset: n => `/api/start?offset=${n}` });
+    video.currentTime = 5;
+    assert.equal(player.clock.currentTime, 25);
+    assert.equal(player.duration, 40);
+    // A stream that keeps the original clock (as long as the video) needs no base.
+    video.duration = 40;
+    await player.load('/api/start?offset=20', { startOffset: 20, fullDuration: 40, urlForOffset: n => `/api/start?offset=${n}` });
+    assert.equal(player.base, 0);
+  } finally { player.destroy(); }
+});
+
+test('a long jump starts the stream again there, a short one or one already loaded does not, and one failure does not stop the rest', async () => {
+  const video = nativeVideo();
+  video.duration = 100;
+  video.readyState = 4;
+  video.buffered = { length: 1, start: () => 0, end: () => 80 };
+  const player = new StandardPlayer({ video });
+  const loads = [];
+  try {
+    await player.load('/api/start', { urlForOffset: n => `/api/start?offset=${n}`, startOffset: 0, fullDuration: 100 });
+    const real = player.load.bind(player);
+    player.load = async (url, options) => { loads.push(url); if (loads.length === 1) throw new Error('start failed'); return real(url, options); };
+    video.currentTime = 10;
+    await player.seek(15); // near
+    await player.seek(60); // far, but loaded
+    assert.deepEqual(loads, []);
+    video.buffered = { length: 1, start: () => 0, end: () => 20 };
+    await assert.rejects(player.seek(90), /start failed/); // far and not loaded: the stream starts again there
+    await player.seek(95); // the failure above does not stop this one
+    assert.deepEqual(loads, ['/api/start?offset=90', '/api/start?offset=95']);
+  } finally { player.destroy(); }
+});
+
+test('a position the browser ignored because the video was not ready is set again when it is', async () => {
+  const video = nativeVideo();
+  video.duration = 100;
+  video.readyState = 0;
+  let ready = false;
+  let at = 0;
+  Object.defineProperty(video, 'currentTime', { get: () => at, set: value => { if (ready) at = value; } });
+  const player = new StandardPlayer({ video });
+  try {
+    await player.seek(30); // Safari ignores this one
+    assert.equal(video.currentTime, 0);
+    ready = true;
+    video.readyState = 1;
+    video.dispatchEvent(new Event('loadedmetadata'));
+    assert.equal(video.currentTime, 30);
+  } finally { player.destroy(); }
+});
+
+test('a seek on a video that is not playing does not wait for the browser to say it has finished', async () => {
+  const video = nativeVideo();
+  video.duration = 100;
+  video.readyState = 1;
+  const player = new StandardPlayer({ video });
+  try {
+    const began = Date.now();
+    await player.seek(50); // paused: no "seeked" is awaited (it would be 5 s)
+    assert.ok(Date.now() - began < 500);
+  } finally { player.destroy(); }
+});
+
 test('fragmented MP4 uses actual codec configuration and cancels the stream on disposal', async t => {
   const result = spawnSync('ffmpeg', [
     '-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=10',
@@ -105,7 +181,7 @@ test('VOD loading falls back once on direct failure and propagates proxy failure
     const banners = [];
     let hidden = 0;
     const context = {
-      startUrl: '/api/start?key=123', readAheadSeconds: 60, readAheadMaxBytes: undefined, readAheadParallelism: undefined, startTime: 0, directAttempt: mode !== 'forced-proxy', vodLoading: true,
+      startUrl: '/api/start?key=123', offsetStart: null, startingAt: extra => () => '/api/start?key=123' + extra, offsetOptions: () => ({}), readAheadSeconds: 60, readAheadMaxBytes: undefined, readAheadParallelism: undefined, startTime: 0, directAttempt: mode !== 'forced-proxy', vodLoading: true,
       // As if the media server was slow to answer and "Waking the media server…" is up.
       waitingForServer: mode === 'forced-proxy', hideBanner: () => { hidden += 1; },
       showBanner: (text, options = {}) => banners.push({ text, ...options }), rejectBlockedPlayback: async () => false,
