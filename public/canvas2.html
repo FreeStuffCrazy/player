@@ -452,7 +452,7 @@
       <div id="topBarRight">
         <span id="quotaLabel"></span>
         <button id="fullscreenBtn" style="display:none" title="Hide the browser's own chrome">Fullscreen</button>
-        <button id="syncBtn" class="shortLabel" title="Link to the other screen" aria-label="Link to the other screen" aria-pressed="false"><span data-icon="link"></span><span id="syncText" class="label"></span></button>
+        <button id="syncBtn" class="shortLabel" title="Link to the other screen" aria-label="Link to the other screen" aria-pressed="false"><span data-icon="link"></span><span id="syncText" class="label">Link</span></button>
         <div id="watchedControls">
           <button id="markWatchedBtn" class="shortLabel" aria-label="Mark watched" title="Mark watched"><span data-icon="check"></span><span class="label">&nbsp;Mark Watched</span></button>
           <button id="markUnwatchedBtn" class="shortLabel" aria-label="Mark unwatched" title="Mark unwatched"><span data-icon="back"></span><span class="label">&nbsp;Mark Unwatched</span></button>
@@ -3028,7 +3028,7 @@
       const SYNC_TOLERANCE = 0.06; // aligning goes on until within this many seconds
       // A linked screen that has drifted further than this is aligned again, though not more often than every few seconds
       // (each time is a jump, and a screen that is only a little out should not keep jumping).
-      const SYNC_RESYNC = 0.1;
+      const SYNC_RESYNC = 0.15;
       const SYNC_REALIGN_MIN_MS = 4000;
       let lastAlignAt = -Infinity;
       const SYNC_ATTEMPTS = 6;
@@ -3076,7 +3076,7 @@
         syncBtn.setAttribute('aria-pressed', syncLinked || syncControlling.length ? 'true' : 'false');
         syncBtn.classList.toggle('followed', !syncLinked && syncControlling.length > 0);
         // Said in words as well, so it is plain which screen controls and which is controlled.
-        document.getElementById('syncText').textContent = note ? '' : syncLinked ? 'Linked' : syncControlling.length === 1 ? `Controlling ${syncControlling[0].label}` : syncControlling.length ? `Controlling ${syncControlling.length} screens` : '';
+        document.getElementById('syncText').textContent = note ? '' : syncLinked ? 'Linked' : syncControlling.length === 1 ? `Controlling ${syncControlling[0].label}` : syncControlling.length ? `Controlling ${syncControlling.length} screens` : 'Link';
       }
       // The Canvas player says whether it wants to be playing, and whether it is seeking; the standard player (Safari on
       // a phone) is the video element, which says so itself.
