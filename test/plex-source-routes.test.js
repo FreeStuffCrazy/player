@@ -216,6 +216,16 @@ test('browsing, playback, the media proxy and watch state go through the Plex so
   assert.equal(progress.url.searchParams.get('key'), '5');
   assert.equal(progress.url.searchParams.get('state'), 'paused');
   assert.equal((await request('/api/library/progress', { method: 'POST', cookie, body: { ratingKey: 'x', timeMs: 1 } })).status, 400);
+  // Past the watched point the item counts as played once, however many reports follow (each one adds a play in Plex).
+  const scrobblesBefore = callsTo('/:/scrobble').length;
+  for (const state of ['playing', 'playing', 'paused', 'playing']) {
+    assert.equal((await request('/api/library/progress', { method: 'POST', cookie, body: { ratingKey: '6', timeMs: 95000, durationMs: 100000, state } })).status, 200);
+  }
+  assert.equal(callsTo('/:/scrobble').length - scrobblesBefore, 1);
+  // Going back (watching it again) starts a new viewing, which counts again at the end.
+  await request('/api/library/progress', { method: 'POST', cookie, body: { ratingKey: '6', timeMs: 1000, durationMs: 100000, state: 'playing' } });
+  await request('/api/library/progress', { method: 'POST', cookie, body: { ratingKey: '6', timeMs: 96000, durationMs: 100000, state: 'playing' } });
+  assert.equal(callsTo('/:/scrobble').length - scrobblesBefore, 2);
   assert.equal((await request('/api/library/watched/5', { method: 'POST', cookie })).status, 200);
   assert.equal(callsTo('/:/scrobble').at(-1).url.searchParams.get('key'), '5');
   assert.equal((await request('/api/plex/unwatched/5', { method: 'POST', cookie })).status, 200);
