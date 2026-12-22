@@ -15,9 +15,15 @@
 //                                     and optionally subtitleTracks(itemId) and
 //                                     subtitleText(itemId, trackId) (see subtitles.js),
 //                                     and audioTracks(itemId) (see audio-tracks.js)
+//                                     A source whose server has Live TV (tuners and a guide) also gives, on library(req):
+//                                     liveAvailable() -> boolean, liveChannels() -> { enabled, channels: [{ id, number, name, logo?, now }] }
+//                                     and liveGuide(channelIds, startMs, endMs) -> { [channelId]: [{ title, description, start, end }] }
 //   sendThumbnail(req, res)
 //   watchState                     -- reportProgress, markWatched, markUnwatched
 //   playback                       -- start, proxy, stop, directCapable, mediaOrigin
+//                                     and, for Live TV, startLive(req, { channelId, state }) -> { upstream }: the response of the
+//                                     server's own continuous MPEG-TS stream of the channel. It sets state.active (with the
+//                                     id of what the server opened) so that stop(active) lets the tuner go.
 //   accounts                       -- search(query), describe(key) for admin
 //                                     pages; see accounts.js
 //

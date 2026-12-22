@@ -714,6 +714,7 @@
       let storage;
       try { storage = localStorage; } catch {}
       const isLive = urlParams.get('live') === '1';
+      let everPlayedLive = false; // whether this live channel has played yet (a drop after that is reconnected; a refusal to tune is not retried)
       // Sync has nothing to do for live TV or music (music turns it off again when a track loads).
       document.getElementById('syncBtn').hidden = isLive || musicPage;
       // While Link is on, this screen follows another and its own playback controls are off.
@@ -1403,7 +1404,7 @@
           if (state === 'playing') clearStoppedBanner();
           mediaControls?.update(state, { position: player?.clock?.currentTime, duration: player?.duration });
           setPinned(state !== 'playing');
-          if (isLive) updateLiveLabel(state);
+          if (isLive) { if (state === 'playing') everPlayedLive = true; updateLiveLabel(state); }
           queueMicrotask(() => reportPlaybackState(state === 'playing' ? 'playing' : state === 'ended' ? 'stopped' : 'paused'));
           // Where this screen is is told as soon as it plays, pauses or runs short of video (and so after every seek), not
           // at the next 10-second report: a screen linked to this one follows from it, and one that is waiting for more
@@ -2495,6 +2496,18 @@
 
       // Live streams have no fixed duration/seek target and isn't scrobble-tracked
       // the way VOD is — hide the controls that don't apply.
+      // A channel from the server's own Live TV is remembered for the tab's "Recently watched" row once it plays.
+      if (isLive && /^[A-Za-z0-9_-]{1,64}$/.test(urlParams.get('channelId') || '')) {
+        const channelId = urlParams.get('channelId');
+        const scope = fetch('/api/auth/me').then(res => (res.ok ? res.json() : null)).then(me => me?.playbackScope).catch(() => null);
+        let checks = 0;
+        const timer = setInterval(() => {
+          if (window.__player?.state === 'playing') {
+            clearInterval(timer);
+            Promise.all([import('/live-recent.js'), scope]).then(([recent, value]) => recent.recordRecentChannel(value, channelId)).catch(() => {});
+          } else if (++checks > 1200) clearInterval(timer);
+        }, 500);
+      }
       if (isLive) {
         document.getElementById('back30').style.display = 'none';
         document.getElementById('fwd30').style.display = 'none';
@@ -2751,17 +2764,28 @@
       const MAX_RECONNECT_ATTEMPTS = 6;
       let reconnecting = false;
       let reconnectAttempt = 0;
-      function scheduleLiveReconnect() {
+      // A channel the server could not tune (no free tuner, or the channel is off the air) is said so; it is not a lost signal.
+      let lastLiveError = null;
+      function scheduleLiveReconnect(error) {
         if (quotaExceededHandled || streamLimitHandled || reconnecting) return;
+        if (error) lastLiveError = error;
+        const tuner = lastLiveError?.code === 'TUNER_UNAVAILABLE';
+        // Each try at tuning puts a session on the media server and holds a tuner, so one that was refused is not retried on its
+        // own: it says why, and the viewer asks again (by going back and choosing the channel).
+        if (tuner && !everPlayedLive) {
+          showBanner(`${lastLiveError.message || 'This channel could not be tuned.'} Go back and try again in a moment.`, { persist: true });
+          log('live channel could not be tuned; not retrying on its own');
+          return;
+        }
         reconnecting = true;
         reconnectAttempt += 1;
         if (reconnectAttempt > MAX_RECONNECT_ATTEMPTS) {
-          showBanner('Live stream unavailable — giving up', { persist: true });
+          showBanner(tuner ? 'This channel could not be tuned. A tuner may be busy, or the channel may be off the air. Go back and try again in a moment.' : 'Live stream unavailable — giving up', { persist: true });
           log(`gave up after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts`);
           return;
         }
         const delay = Math.min(3000 * reconnectAttempt, 20000);
-        showBanner(`Live signal lost — reconnecting… (${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})`, { persist: true });
+        showBanner(tuner ? `No tuner could tune this channel — trying again… (${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})` : `Live signal lost — reconnecting… (${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})`, { persist: true });
         setTimeout(async () => {
           reconnecting = false; // allow a fresh schedule once this attempt resolves, including a recursive retry below
           if (quotaExceededHandled || streamLimitHandled) return;
@@ -2771,7 +2795,7 @@
             showBanner('Reconnected');
           } catch (err) {
             log(`reconnect attempt ${reconnectAttempt} failed: ${err.message}`);
-            scheduleLiveReconnect();
+            scheduleLiveReconnect(err);
           }
         }, delay);
       }
@@ -2791,7 +2815,7 @@
         } catch (err) {
           if (streamLimitHandled) return;
           log(`Live stream failed: ${err.message}`);
-          scheduleLiveReconnect();
+          scheduleLiveReconnect(err);
         }
       } else {
         directAttempt = directAttempt && await directCapablePromise;

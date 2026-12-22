@@ -55,6 +55,7 @@ const KID = '9'.repeat(31) + '8';
 // user: who the next sign-in is; tokenUsers maps each issued token to its user.
 const jellyfin = { quickConnect: true, approved: false, administrator: false, otherServer: false, extraMasterLines: '', tokens: 0,
   user: { Id: USER, Name: 'Sam' }, tokenUsers: new Map() };
+const LIVE_CHANNEL = 'c'.repeat(32);
 const calls = [];
 // Media playlist requests that time out first, as when Jellyfin waits on a drive spinning up.
 let coldDriveTimeouts = 0;
@@ -148,6 +149,14 @@ globalThis.fetch = async (value, options = {}) => {
   if (p === `/videos/${DASHED}/main.m3u8` && coldDriveTimeouts > 0) { coldDriveTimeouts -= 1; throw new DOMException('The operation timed out.', 'TimeoutError'); }
   if (p === `/videos/${DASHED}/main.m3u8`) return new Response(`#EXTM3U\n#EXTINF:3.0,\nhls1/main/0.ts?PlaySessionId=${PLAY}&runtimeTicks=0\n#EXT-X-ENDLIST\n`, { headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
   if (p === `/videos/${DASHED}/hls1/main/0.ts`) return new Response(new Uint8Array(188), { headers: { 'Content-Type': 'video/mp2t' } });
+  if (p === '/LiveTv/Info') return json({ IsEnabled: jellyfin.liveTv !== false });
+  if (p === '/LiveTv/Channels') return json({ Items: [{ Id: LIVE_CHANNEL, Name: 'KGO', Number: '7', ImageTags: { Primary: 'x' }, CurrentProgram: { Name: 'News', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' } }] });
+  if (p === '/LiveTv/Programs') return json({ Items: [{ ChannelId: LIVE_CHANNEL, Name: 'News', EpisodeTitle: 'Tonight', Overview: 'The day', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }, { ChannelId: 'f'.repeat(32), Name: 'Other', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }] });
+  if (p === `/Items/${LIVE_CHANNEL}/PlaybackInfo`) return json({ PlaySessionId: PLAY, MediaSources: [{ Id: LIVE_CHANNEL, LiveStreamId: 'live-stream-1',
+    TranscodingUrl: `/videos/${DASHED}/stream.ts?DeviceId=x&MediaSourceId=${LIVE_CHANNEL}&PlaySessionId=${PLAY}&ApiKey=jf-token&LiveStreamId=live-stream-1&VideoBitrate=616000` }] });
+  if (p === `/videos/${DASHED}/stream.ts` && jellyfin.streamFails) return new Response('', { status: 500 });
+  if (p === `/videos/${DASHED}/stream.ts`) return new Response(new Uint8Array(188), { headers: { 'Content-Type': 'video/mp2t' } });
+  if (p === '/LiveStreams/Close') return new Response(null, { status: 204 });
   if (['/Sessions/Playing', '/Sessions/Playing/Progress', '/Sessions/Playing/Stopped', '/Sessions/Logout', '/Videos/ActiveEncodings'].includes(p)) return new Response(null, { status: 204 });
   if (p === `/UserPlayedItems/${MOVIE}`) return json({ Played: m === 'POST' });
   throw new Error(`Unexpected mocked Jellyfin request: ${m} ${p}`);
@@ -342,6 +351,64 @@ test('playback goes through the proxy with the token kept on the server', async 
   assert.equal(stop.get('playSessionId'), PLAY);
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(callsTo('/Sessions/Logout', 'POST').length >= 1);
+});
+
+test('live TV: the channels and guide come from the server, one channel streams as MPEG-TS, and leaving frees the tuner', async () => {
+  const cookie = await session();
+  assert.deepEqual((await request('/api/library/live/available', { cookie })).json, { enabled: true });
+  const channels = (await request('/api/library/live/channels', { cookie })).json;
+  assert.equal(channels.enabled, true);
+  assert.deepEqual(channels.channels.map(channel => [channel.id, channel.number, channel.name, channel.now?.title]), [[LIVE_CHANNEL, '7', 'KGO', 'News']]);
+  assert.match(channels.channels[0].logo, /^\/api\/library\/thumb\?/);
+
+  const start = Date.parse('2026-12-22T04:00:00Z');
+  const guide = (await request(`/api/library/live/guide?ids=${LIVE_CHANNEL}&start=${start}&end=${start + 7200000}`, { cookie })).json;
+  assert.deepEqual(Object.keys(guide.channels), [LIVE_CHANNEL], 'only the channels asked for');
+  assert.deepEqual(guide.channels[LIVE_CHANNEL].programs.map(program => [program.title, program.description]), [['News: Tonight', 'The day']]);
+  assert.equal(callsTo('/LiveTv/Programs').at(-1).url.searchParams.get('ChannelIds'), LIVE_CHANNEL);
+  for (const bad of [`ids=nope&start=${start}&end=${start + 1000}`, `ids=${LIVE_CHANNEL}&start=${start}&end=${start}`, `ids=${LIVE_CHANNEL}&start=${start}&end=${start + 7 * 3600000}`]) {
+    assert.equal((await request(`/api/library/live/guide?${bad}`, { cookie })).status, 400, bad);
+  }
+
+  const stream = await request(`/api/library/live/stream?channelId=${LIVE_CHANNEL}&quality=low&playbackId=live-play`, { cookie });
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers['content-type'], 'video/mp2t');
+  assert.equal(stream.bytes, 188);
+  const info = callsTo(`/Items/${LIVE_CHANNEL}/PlaybackInfo`).at(-1);
+  assert.equal(info.url.searchParams.get('autoOpenLiveStream'), 'true');
+  const transcode = info.body.DeviceProfile.TranscodingProfiles[0];
+  assert.deepEqual([transcode.Container, transcode.Protocol], ['ts', 'http'], 'one continuous stream, not segments');
+  const upstream = callsTo(`/videos/${DASHED}/stream.ts`).at(-1);
+  assert.equal(upstream.url.searchParams.get('ApiKey'), null, 'the token goes in the header, not the URL');
+  assert.match(upstream.headers.Authorization, /Token="jf-token-/);
+  // The tier's size and frame rate are asked for outright (this was low: 640x360, 30 frames a second), and the video is not passed on.
+  assert.deepEqual([upstream.url.searchParams.get('MaxWidth'), upstream.url.searchParams.get('MaxHeight'), upstream.url.searchParams.get('MaxFramerate'), upstream.url.searchParams.get('AllowVideoStreamCopy')], ['640', '360', '30', 'false']);
+  assert.equal((await request('/api/library/live/stream?channelId=nope', { cookie })).status, 400);
+
+  // The page leaving lets the tuner go.
+  const closes = callsTo('/LiveStreams/Close', 'POST').length;
+  assert.equal((await request('/api/playback/usage', { method: 'POST', cookie, body: { playbackId: 'live-play', state: 'stopped', leave: true } })).status, 200);
+  const closed = callsTo('/LiveStreams/Close', 'POST');
+  assert.equal(closed.length, closes + 1);
+  assert.equal(closed.at(-1).url.searchParams.get('liveStreamId'), 'live-stream-1');
+});
+
+test('live TV: a stream the server cannot start is a channel that could not be tuned', async () => {
+  const cookie = await session();
+  jellyfin.streamFails = true;
+  try {
+    const refused = await request(`/api/library/live/stream?channelId=${LIVE_CHANNEL}&playbackId=live-fails`, { cookie });
+    assert.equal(refused.status, 503);
+    assert.equal(refused.json.code, 'TUNER_UNAVAILABLE');
+  } finally { jellyfin.streamFails = false; }
+});
+
+test('live TV: a server without it says so', async () => {
+  const cookie = await session();
+  jellyfin.liveTv = false;
+  try {
+    assert.deepEqual((await request('/api/library/live/channels', { cookie })).json, { enabled: false, channels: [] });
+  } finally { jellyfin.liveTv = true; }
 });
 
 test('an item lists its subtitle tracks, text ones separately from picture ones', async () => {

@@ -87,6 +87,15 @@ The second screen does not have to be the car's rear screen. A phone or tablet c
 - **How close the sync is.** With Canvas playback (HTTPS) a linked phone keeps within a fraction of a second. Without it, a browser plays the video with its own player, and the sync is looser: it can trail by a second or more.
 - **Fullscreen on an iPhone.** Safari cannot make the page fullscreen from a browser tab. The Fullscreen button says how: add the player to your Home Screen (Share, then Add to Home Screen) and open it from there. It then runs as an app with no browser around it.
 
+## Live TV
+
+If your Jellyfin, Emby or Plex server has Live TV set up (a tuner or an M3U playlist, with guide data), the browse page gets a **Live TV** tab: a channel guide you can search, a program's details, and **Watch live**. The player streams the channel through your server, so its own tuners and transcoding do the work, and it lets the tuner go when you leave or change channel.
+
+- **What your server needs:** Live TV turned on, with channels, and the viewer allowed to watch it. Emby needs Emby Premiere for Live TV. A guide only shows if your server has guide data loaded.
+- **Plex:** with a DVR set up, the tab lists the DVR's channels and its guide, and a channel plays through Plex's own transcoder. A channel that no device of the DVR can tune says so, and can be tried again.
+- **Not included yet:** recordings and timers.
+- **Through the connector plugin:** a Jellyfin server reached through the connector needs the plugin version that forwards the Live TV requests.
+
 ## For developers
 
 Use Node.js 24: run `npm ci`, configure `.env`, run `npm start`, and open `http://localhost:3000`. Run `npm test` to check changes. See [plugin development](PLUGIN_DEVELOPMENT.md) and [contributing](CONTRIBUTING.md).

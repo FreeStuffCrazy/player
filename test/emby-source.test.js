@@ -94,6 +94,12 @@ async function fakeEmby(input, init = {}) {
   }
   if (url.pathname === '/videos/909/hls1/main/0.ts') return new Response('SEGMENT', { headers: { 'Content-Type': 'video/mp2t' } });
   if (['/Sessions/Playing', '/Sessions/Playing/Progress', '/Sessions/Playing/Stopped', '/Sessions/Logout', '/Videos/ActiveEncodings', `/Users/${USER_ID}/PlayedItems/909`].includes(url.pathname)) return new Response(null, { status: 204 });
+  if (url.pathname === '/LiveTv/Info') return json({ IsEnabled: true });
+  if (url.pathname === '/LiveTv/Channels') return json({ Items: [{ Id: 77, Name: 'KGO', Number: '7', ImageTags: { Primary: 'x' }, CurrentProgram: { Name: 'News', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' } }] });
+  if (url.pathname === '/LiveTv/Programs') return json({ Items: [{ ChannelId: 77, Name: 'News', EpisodeTitle: 'Tonight', Overview: 'The day', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }, { ChannelId: 78, Name: 'Other', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }] });
+  if (url.pathname === '/Items/77/PlaybackInfo') return json({ PlaySessionId: PLAY, MediaSources: [{ Id: 'live_77', LiveStreamId: 'live-stream_1', TranscodingUrl: `/videos/77/stream.ts?DeviceId=x&PlaySessionId=${PLAY}&api_key=SECRET&LiveStreamId=live-stream_1` }] });
+  if (url.pathname === '/videos/77/stream.ts') return new Response('TSBYTES', { headers: { 'Content-Type': 'video/mp2t' } });
+  if (url.pathname === '/LiveStreams/Close') return new Response(null, { status: 204 });
   return json({}, 404);
 }
 
@@ -126,6 +132,18 @@ app.get('/lib/playlists', library(lib => lib.playlists()));
 app.get('/lib/playlist/:id', library((lib, req) => lib.playlistItems(req.params.id)));
 app.get('/lib/tracks/:id', library((lib, req) => lib.subtitleTracks(req.params.id)));
 app.get('/lib/text/:id/:track', library(async (lib, req) => ({ text: await lib.subtitleText(req.params.id, req.params.track) })));
+app.get('/live/channels', library(lib => lib.liveChannels()));
+app.get('/live/guide', library((lib, req) => lib.liveGuide(req.query.ids.split(','), Number(req.query.start), Number(req.query.end))));
+let liveState = {};
+app.get('/live/stream', async (req, res) => {
+  liveState = {};
+  try {
+    const { upstream } = await source.playback.startLive(req, { channelId: req.query.channelId, state: liveState });
+    res.set('Content-Type', 'video/mp2t');
+    pipeUpstream(upstream, res);
+  } catch (error) { res.status(502).json({ error: error.message }); }
+});
+app.post('/live/stop', async (_req, res) => { await source.playback.stop(liveState.active); res.json({ ok: true }); });
 app.get('/thumb', (req, res) => source.sendThumbnail(req, res));
 app.post('/progress', async (req, res) => { await source.watchState.reportProgress(req, req.body); res.json({ ok: true }); });
 app.post('/watched/:id', async (req, res) => { await source.watchState.markWatched(req, req.params.id); res.json({ ok: true }); });
@@ -205,6 +223,32 @@ test('text subtitles are fetched as SubRip and returned as WebVTT; picture ones 
   const { text } = await (await send('/lib/text/909/3')).json();
   assert.match(text, /^WEBVTT\n\n00:01:08\.777 --> 00:01:12\.155\nBoy meets girl\./);
   assert.equal((await (await send('/lib/text/909/5')).json()).text, null, 'a picture track has no text');
+});
+
+test('live TV: channels and guide come from the server, a channel streams as MPEG-TS, and stopping frees the tuner', async () => {
+  const channels = await (await send('/live/channels')).json();
+  assert.equal(channels.enabled, true);
+  assert.deepEqual(channels.channels.map(channel => [channel.id, channel.number, channel.name, channel.now?.title]), [['77', '7', 'KGO', 'News']]);
+  assert.match(channels.channels[0].logo, /^\/api\/library\/thumb\?/);
+  const guide = await (await send('/live/guide?ids=77&start=1000&end=2000000')).json();
+  assert.deepEqual(Object.keys(guide), ['77'], 'only the channels asked for');
+  assert.deepEqual(guide['77'].map(program => [program.title, program.description]), [['News: Tonight', 'The day']]);
+  assert.equal(calls.findLast(call => call.path === '/LiveTv/Programs').params.get('ChannelIds'), '77');
+
+  const stream = await send('/live/stream?channelId=77&quality=low');
+  assert.equal(stream.status, 200);
+  assert.equal(await stream.text(), 'TSBYTES');
+  const info = calls.findLast(call => call.path === '/Items/77/PlaybackInfo');
+  assert.equal(info.params.get('AutoOpenLiveStream'), 'true');
+  assert.deepEqual([info.body.DeviceProfile.TranscodingProfiles[0].Container, info.body.DeviceProfile.TranscodingProfiles[0].Protocol], ['ts', 'http'], 'one continuous stream, not segments');
+  const upstream = calls.findLast(call => call.path === '/videos/77/stream.ts');
+  assert.equal(upstream.params.has('api_key'), false, 'the token goes in the header, not the URL');
+  assert.equal(upstream.headers['X-Emby-Token'], TOKEN);
+  // The tier's size and frame rate are asked for outright (this was low: 640x360, 30 frames a second), and the video is not passed on.
+  assert.deepEqual(['MaxWidth', 'MaxHeight', 'MaxFramerate', 'AllowVideoStreamCopy'].map(name => upstream.params.get(name)), ['640', '360', '30', 'false']);
+  assert.equal((await send('/live/stop', { method: 'POST' })).status, 200);
+  assert.equal(calls.findLast(call => call.path === '/LiveStreams/Close').params.get('LiveStreamId'), 'live-stream_1');
+  assert.equal((await send('/live/stream?channelId=nope')).status, 502);
 });
 
 test('a stream asks for no subtitles, never exposes the token, and goes through the proxy', async () => {

@@ -2,6 +2,8 @@
 // Plex's transcoder, and watch state. server.js talks to it only through the
 // source interface described in sources.js, so other backends can sit beside it.
 
+import { followLiveHls, primeLiveStream } from './live-hls.js';
+import { createReleaser } from './tuner-release.js';
 import crypto from 'node:crypto';
 import { rewriteManifest } from './plex-manifest.js';
 import { resolveAccountId, authorizedNextUp } from './profile-identity.js';
@@ -194,8 +196,96 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
 
   // ---- Playback -----------------------------------------------------------
 
-  async function stopTranscode({ sessionId, token, plexUrl = owner.url, kind = 'video' }) {
+  // What Plex hears about a live session while it is watched (and when it is not any more): the same timeline report a
+  // client makes for any playback. Without it the server expires the tuner by itself, minutes later; with "stopped" it lets
+  // the tuner go at once.
+  async function reportLiveTimeline({ plexUrl, token, live }, state, req = null) {
+    const params = new URLSearchParams({ ratingKey: live.ratingKey, key: live.path, state, hasMDE: '1', time: '0', duration: String(live.duration || 0), 'X-Plex-Session-Identifier': live.identifier });
+    const response = await fetch(`${plexUrl}/:/timeline?${params}`, { headers: { ...plexHeaders(token, req), 'X-Plex-Session-Identifier': live.identifier }, redirect: 'error', signal: AbortSignal.timeout(8000) });
+    await response.body?.cancel();
+    if (!response.ok && response.status !== 404) throw new Error(`Plex ${response.status}`);
+  }
+
+  // A live channel as one continuous MPEG-TS stream (the player's live mode reads that). The server tunes the channel, then
+  // its transcoder plays the tuner's session like any other video (as Plex clients ask it to), into a playlist that keeps growing.
+  // Every tune puts a session on the server and holds a tuner, so this keeps them few: one live stream at a time for an account
+  // (a second screen is told the tuner is in use), and a channel that failed to tune is not asked again for half a minute.
+  const liveStreams = new Map(); // token -> identifiers of the live sessions it has open (or is opening)
+  const failedTunes = new Map(); // `${token}|${channel}` -> when it may be asked again
+  const MAX_LIVE_STREAMS = Math.max(1, Number.parseInt(env.PLEX_LIVE_MAX_STREAMS, 10) || 1);
+  const refuseTune = message => Object.assign(new Error(message), { status: 503, tuner: true, tunerMessage: message });
+
+  async function startLive(req, { channelId, state }) {
+    const token = tokenForRequest(req);
+    const plexUrl = urlForRequest(req);
+    const identifier = crypto.randomUUID();
+    const holds = liveStreams.get(token) || new Set();
+    if ((failedTunes.get(`${token}|${channelId}`) || 0) > Date.now()) throw refuseTune('This channel could not be tuned a moment ago. Try again in a little while.');
+    if (holds.size >= MAX_LIVE_STREAMS) throw refuseTune('The tuner is in use by another screen. Stop that one first.');
+    holds.add(identifier);
+    liveStreams.set(token, holds);
+    const letGo = () => { holds.delete(identifier); if (!holds.size) liveStreams.delete(token); };
+    let tuned;
+    try { tuned = await libraryForRequest(req).liveTune(channelId, identifier); }
+    catch (error) {
+      letGo();
+      if (error.tuner) failedTunes.set(`${token}|${channelId}`, Date.now() + 30000);
+      throw error;
+    }
+    const sessionId = crypto.randomUUID();
+    const live = { path: tuned.sessionPath, ratingKey: tuned.ratingKey, duration: tuned.duration, identifier };
+    // Remembered before the stream is asked for, so that leaving at any point lets the tuner go.
+    state.active = { source: id, sessionId, token, plexUrl, kind: 'live', live, letGo };
+    const params = plexTranscodeParams(tuned.sessionPath, sessionId, qualityTierFor(req.query.quality));
+    // The video is always converted to the quality tier's size, frame rate and bitrate: a live channel carries no stream details
+    // for the server to compare with the limits, so left to itself it passes the tuner's video on as it is (720p at 60 frames a second
+    // for a sports channel, whatever the tier). The sound is passed on where it can be.
+    for (const [name, value] of Object.entries({
+      directStream: '0', directStreamAudio: '1', copyts: '0', mediaBufferSize: '102400', autoAdjustQuality: '0', addDebugOverlay: '0',
+      'X-Plex-Session-Identifier': identifier, 'X-Plex-Incomplete-Segments': '1',
+    })) params.set(name, value);
+    const decision = await fetch(`${plexUrl}/video/:/transcode/universal/decision?${params}`, {
+      headers: { ...plexHeaders(token, req), Accept: 'application/json' }, signal: AbortSignal.timeout(30000), redirect: 'error',
+    });
+    await decision.body?.cancel();
+    if (!decision.ok) {
+      console.error('Plex live transcode decision failed', decision.status);
+      failedTunes.set(`${token}|${channelId}`, Date.now() + 30000);
+      throw Object.assign(new Error('This channel cannot be streamed'), { status: 502, tuner: true });
+    }
+    // While the stream is open the session is kept alive, so the server does not take the tuner back.
+    const beat = setInterval(() => reportLiveTimeline({ plexUrl, token, live }, 'playing', req).catch(() => {}), 30000);
+    beat.unref();
+    const base = new URL(plexUrl);
+    const stream = followLiveHls({
+      playlistUrl: `${plexUrl}/video/:/transcode/universal/start.m3u8?${params}`,
+      startupMs: 40000,
+      onEnd: () => clearInterval(beat),
+      headers: plexHeaders(token, req),
+      fetchImpl: async (url, init) => {
+        const response = await fetch(url, init);
+        if (!response.ok) console.error('Plex live stream request failed', response.status, new URL(url).pathname.replace(/[0-9a-f-]{20,}/g, '<id>'));
+        return response;
+      },
+      // Only this server's own transcoder paths.
+      isAllowed: value => { try { const url = new URL(value); return url.protocol === base.protocol && url.host === base.host && url.pathname.startsWith('/video/:/transcode/universal/'); } catch { return false; } },
+    });
+    // The channel is tuned, but the transcoder may still fail to produce anything: that is reported as a channel that could not be tuned.
+    try { return { upstream: new Response(await primeLiveStream(stream)) }; }
+    catch (error) { clearInterval(beat); failedTunes.set(`${token}|${channelId}`, Date.now() + 30000); throw Object.assign(error, { tuner: true }); }
+  }
+
+  const tunerReleaser = createReleaser({ onGiveUp: () => console.error('Gave up releasing a Plex live tune') });
+  setInterval(() => tunerReleaser.sweep().catch(() => {}), 15000).unref();
+
+  async function stopTranscode({ sessionId, token, plexUrl = owner.url, kind = 'video', live, letGo }) {
     if (!sessionId) return;
+    letGo?.();
+    // A live channel also holds a tuner: telling Plex the session has stopped lets it go. If that fails it is kept and tried
+    // again (see tunerReleaser), since a tuner held for no one is a tuner no one else can use.
+    if (live) {
+      await tunerReleaser.release(`live:${live.identifier}`, () => reportLiveTimeline({ plexUrl, token, live }, 'stopped'));
+    }
     const params = new URLSearchParams({ session: sessionId });
     try {
       await fetch(`${plexUrl}/${kind === 'music' ? 'music' : 'video'}/:/transcode/universal/stop?${params}`, {
@@ -776,12 +866,18 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     accounts,
     // Plex item keys are numeric ratingKeys.
     isValidId: value => typeof value === 'string' && /^\d+$/.test(value),
+    // A Live TV channel is a DVR and a channel number: `<dvr>-<number>`.
+    isValidChannelId: value => typeof value === 'string' && /^\d{1,6}-[0-9A-Za-z]{1,20}$/.test(value),
     auth: plexAuth,
     registerRoutes,
     library(req) {
       const lib = libraryForRequest(req);
       return {
         libraries: () => lib.libraries(),
+        liveAvailable: () => lib.liveAvailable(),
+        liveChannels: () => lib.liveChannels(),
+        liveGuide: (ids, start, end) => lib.liveGuide(ids, start, end),
+        liveTune: channelId => lib.liveTune(channelId),
         libraryItems: (libraryId, options) => lib.libraryItems(libraryId, options),
         recentlyAdded: libraryId => lib.recentlyAdded(libraryId),
         recommendedHubs: libraryId => lib.recommendedHubs(libraryId),
@@ -807,6 +903,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     watchState: { reportProgress, markWatched, markUnwatched, watchedFraction: req => localProgress.finishedThreshold(serverIdForRequest(req)) },
     playback: {
       start: startStream,
+      startLive,
       proxy: proxyMedia,
       stop: stopTranscode,
       // Whether the browser could fetch media straight from this server.

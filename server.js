@@ -28,6 +28,7 @@ import { safeReturnPath } from './public/safe-navigation.js';
 import { screenFor, owner } from './screen-id.js';
 import { createScreenPositions } from './screen-positions.js';
 import { pipeUpstream as pipeUpstreamBody } from './pipe-upstream.js';
+import { watchLease } from './live-lease.js';
 
 const ITEM_KEY = process.env.ITEM_KEY;
 const PORT = process.env.PORT || 3000;
@@ -335,7 +336,8 @@ app.get('/api/plugin/frontend', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
   const assets = await Promise.all(plugins.map((p) => p.getFrontendAssets?.(req)));
-  res.json({ scripts: assets.flatMap(a => a?.scripts || []), playerScripts: assets.flatMap(a => a?.playerScripts || []) });
+  // The Live TV tab of a media server that has its own (the page asks whether this one does).
+  res.json({ scripts: ['/live-tv-tab.js', ...assets.flatMap(a => a?.scripts || [])], playerScripts: assets.flatMap(a => a?.playerScripts || []) });
   } catch (err) { res.status(502).json({ error: safeError(err) }); }
 });
 
@@ -427,8 +429,13 @@ function markPlaybackActive(){
   lastPlaybackMark=at;
   try{writeFileSync(path.join(dataDir,'.playback-active'),String(at),{mode:0o600});}catch{ /* only a courtesy to deploy scripts */ }
 }
+// When each playback last said it was alive (its page reports every few seconds). A live stream with no one reporting is let go.
+const playbackBeats = new Map();
+const noteBeat = playbackId => { if (playbackBeats.size >= 1000) playbackBeats.delete(playbackBeats.keys().next().value); playbackBeats.delete(playbackId); playbackBeats.set(playbackId, Date.now()); };
+const LIVE_LEASE_MS = 120000;
 app.post('/api/playback/usage',async(req,res)=>{
   const {playbackId,state}=req.body || {};
+  if(typeof playbackId==='string' && state!=='stopped')noteBeat(playbackId);
   if(typeof playbackId!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(playbackId) || !['playing','paused','stopped'].includes(state))return res.status(400).json({error:'Valid playback ID and state required'});
   if(state==='playing')markPlaybackActive();
   // A page that is being left says so, and its stream is stopped now: the media server goes on showing it as playing
@@ -705,6 +712,71 @@ library.get('/lyric/:id/:track', async (req, res) => {
   }
 });
 library.get('/ondeck', libraryRoute(lib => lib.continueWatching()));
+
+// Live TV from the media server's own tuners and guide (a server that has none answers { enabled: false }).
+library.get('/live/available', libraryRoute(async lib => ({ enabled: typeof lib.liveAvailable === 'function' ? await lib.liveAvailable() : false })));
+library.get('/live/channels', libraryRoute(async lib => (typeof lib.liveChannels === 'function' ? lib.liveChannels() : { enabled: false, channels: [] })));
+library.get('/live/guide', async (req, res) => {
+  const source = sourceFor(req);
+  const ids = typeof req.query.ids === 'string' ? [...new Set(req.query.ids.split(','))] : [];
+  const start = Number(req.query.start), end = Number(req.query.end);
+  if (!ids.length || ids.length > 48 || !ids.every(id => (source.isValidChannelId || source.isValidId)(id)) || !Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 21600000) {
+    return res.status(400).json({ error: 'Valid channels and time range required' });
+  }
+  if (typeof source.library(req).liveGuide !== 'function') return res.json({ channels: {} });
+  try {
+    const guide = await source.library(req).liveGuide(ids, start, end);
+    res.json({ channels: Object.fromEntries(Object.entries(guide).map(([id, programs]) => [id, { programs }])) });
+  } catch { res.status(502).json({ error: 'Guide temporarily unavailable' }); }
+});
+// One channel as a continuous stream, for the player's live mode (?live=1&src=...). Counted like any playback, and
+// the viewer's previous stream is stopped first; leaving the player stops this one (and so frees the tuner).
+library.get('/live/stream', async (req, res) => {
+  const source = sourceFor(req);
+  const channelId = String(req.query.channelId || '');
+  if (!(source.isValidChannelId || source.isValidId)(channelId) || typeof source.playback.startLive !== 'function') return res.status(400).json({ error: 'Valid channel required' });
+  const playbackId = String(req.query.playbackId || '');
+  try {
+    await beginWatchTime(req, res);
+    let upstream, mine;
+    await playbackSessions.run(viewerFor(req), async state => {
+      await stopState(state);
+      try { ({ upstream } = await source.playback.startLive(req, { channelId, state })); }
+      catch (error) { await stopState(state); throw error; }
+      state.playbackId = playbackId;
+      mine = state.active;
+    });
+    res.status(200);
+    res.set({ 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+    // The viewer going away ends this stream (not whichever the same viewer started since, such as on a reconnect).
+    // If another start or stop is in progress for the viewer just then, this tries again, so the tuner is not left held.
+    const release = async (triesLeft = 6) => {
+      try { await playbackSessions.run(viewerFor(req), async state => { if (state.active === mine) await stopState(state); }, { create: false }); }
+      catch { if (triesLeft > 0) setTimeout(() => release(triesLeft - 1), 1000).unref(); }
+    };
+    // A page that vanishes without its connection closing stops reporting: with no report for two minutes the stream is
+    // ended, which lets the tuner go (see live-lease.js).
+    let stopWatching = () => {};
+    if (playbackId) {
+      noteBeat(playbackId);
+      stopWatching = watchLease({ lastBeat: () => playbackBeats.get(playbackId), leaseMs: LIVE_LEASE_MS, onExpired: () => { console.error('Live stream ended: its page stopped reporting'); res.destroy(); } });
+    }
+    res.once('close', () => { stopWatching(); release(); });
+    pipeUpstream(upstream, res);
+  } catch (err) {
+    if (res.headersSent) return res.destroy();
+    // (A code that is a string is one of ours: quota or stream limit. A timeout or an abort has a number.)
+    const ours = typeof err.code === 'string';
+    // A channel that could not be tuned: a tuner is busy, or the channel is off the air. Worth trying again shortly.
+    if (err.tuner) {
+      console.error('Live stream could not be tuned:', String(err?.message || err).slice(0, 160));
+      return res.status(503).set('Retry-After', '5').json({ error: err.tunerMessage || 'This channel could not be tuned right now. A tuner may be busy, or the channel may be off the air.', code: 'TUNER_UNAVAILABLE' });
+    }
+    if (!ours) console.error('Live stream failed:', err?.name, String(err?.message || err).slice(0, 200));
+    res.status(ours ? 403 : err.status === 404 ? 404 : Number.isInteger(err.status) && err.status >= 500 ? 502 : err?.name === 'AbortError' || err?.name === 'TimeoutError' ? 504 : 503)
+      .json({ error: err.code === 'ACCOUNT_STREAM_LIMIT' ? 'Account stream limit reached' : err.code === 'QUOTA_EXCEEDED' ? 'Playback time limit reached' : safeError(err), ...(ours ? { code: err.code, resetAt: err.resetAt } : {}) });
+  }
+});
 // The episode after this one, and how far in the item counts as watched -- the
 // player offers Play Next from that point and moves on by itself at the end.
 library.get('/next/:id', libraryRoute(async (lib, req) => {

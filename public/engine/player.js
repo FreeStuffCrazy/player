@@ -261,7 +261,8 @@ export class Player {
     }
     if (!response.ok || !response.body) {
       const detail = await response.json().catch(() => null);
-      throw new Error(detail?.error || `Failed to fetch live stream: ${response.status}`);
+      // (What the server says, and the code it gives, such as TUNER_UNAVAILABLE for a channel that could not be tuned.)
+      throw Object.assign(new Error(detail?.error || `Failed to fetch live stream: ${response.status}`), { status: response.status, ...(typeof detail?.code === 'string' ? { code: detail.code } : {}) });
     }
 
     this.isLive = true;

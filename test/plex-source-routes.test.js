@@ -52,6 +52,7 @@ globalThis.fetch = async (value, options = {}) => {
   calls.push({ url, options });
   const json = body => Response.json(body);
   const p = url.pathname;
+  const m = options.method || 'GET';
   if (p === '/identity') return json({ MediaContainer: { machineIdentifier: 'test-server' } });
   if (p === '/:/prefs') return json({ MediaContainer: { Setting: [] } });
   if (p === '/api/v2/pins') return json({ id: ++pinSequence, code: 'TEST' });
@@ -95,6 +96,23 @@ globalThis.fetch = async (value, options = {}) => {
   if (/^\/video\/:\/transcode\/universal\/session\/[^/]+\/base\/00000\.ts$/.test(p)) {
     return new Response(new Uint8Array(188), { headers: { 'Content-Type': 'video/mp2t' } });
   }
+  if (p === '/livetv/dvrs/25/channels/abc-espn/tune' && m === 'POST') return json({ MediaContainer: { MediaSubscription: [{ MediaGrabOperation: [{ id: 'op-1234-abcd', Metadata: { key: '/livetv/sessions/11111111-2222-3333-4444-555555555555', ratingKey: '777', duration: 3600000 } }] }] } });
+  if (p === '/livetv/dvrs/25/channels/abc-nbc/tune' && m === 'POST') return json({ MediaContainer: { size: 0, message: 'Could not tune channel. Please check your tuner or antenna.', status: -1 } });
+  if (/^\/livetv\/sessions\/s-1\/op-1234-abcd\/seg[56]\.ts$/.test(p)) return new Response(new Uint8Array(188), { headers: { 'Content-Type': 'video/mp2t' } });
+  if (p === '/livetv/dvrs') return json({ MediaContainer: { Dvr: [{ key: '25', epgIdentifier: 'tv.plex.providers.epg.cloud:25', lineupTitle: 'Lineup', Lineup: [{ id: 'lineup://tv.plex.providers.epg.cloud/abc#Lineup' }] }] } });
+  if (p === '/livetv/dvrs/25') return json({ MediaContainer: { Dvr: [{ key: '25', Device: [{ ChannelMapping: [
+    { channelKey: 'abc-espn', deviceIdentifier: '38', enabled: '1', lineupIdentifier: '038' },
+    { channelKey: 'abc-nbc', deviceIdentifier: '3', enabled: '1', lineupIdentifier: '003' },
+    { channelKey: 'abc-off', deviceIdentifier: '9', enabled: '0', lineupIdentifier: '009' },
+    { channelKey: 'abc-unknown', deviceIdentifier: '11', enabled: '1', lineupIdentifier: '011' }] }] }] } });
+  if (p === '/livetv/epg/channels') return json({ MediaContainer: { Channel: [
+    { identifier: '038', key: 'abc-espn', channelVcn: '038', title: 'ESPN', callSign: 'ESPN' },
+    { identifier: '003', key: 'abc-nbc', channelVcn: '003', title: 'NBC', callSign: 'KNTV' },
+    { identifier: '009', key: 'abc-off', channelVcn: '009', title: 'Off', callSign: 'OFF' }] } });
+  if (p === '/tv.plex.providers.epg.cloud:25/grid') return json({ MediaContainer: { Metadata: [
+    { type: 'episode', title: 'Pilot', grandparentTitle: 'The Show', summary: 'It begins', Media: [{ channelIdentifier: 'abc-nbc', beginsAt: 1000, endsAt: 4600 }, { channelIdentifier: 'abc-espn', beginsAt: 5000, endsAt: 6000 }, { channelIdentifier: 'abc-nbc', beginsAt: 99000, endsAt: 99900 }] },
+    { type: 'movie', title: 'A Film', summary: '', Media: [{ channelIdentifier: 'abc-espn', beginsAt: 2000, endsAt: 5000 }] }] } });
+  if (p === '/:/timeline') return new Response('');
   if (p === '/video/:/transcode/universal/stop') return new Response('');
   if (p === '/:/progress' || p === '/:/scrobble' || p === '/:/unscrobble') return new Response('');
   if (p === '/photo/:/transcode') return new Response(new Uint8Array(10), { headers: { 'Content-Type': 'image/jpeg' } });
@@ -103,14 +121,14 @@ globalThis.fetch = async (value, options = {}) => {
 const { app } = await import('../server.js');
 after(() => { globalThis.fetch = originalFetch; rmSync(temporary, { recursive: true, force: true }); });
 
-function request(url, { method = 'GET', body, cookie = '' } = {}) {
+function request(url, { method = 'GET', body, cookie = '', headers: extraHeaders = {} } = {}) {
   return new Promise((resolve, reject) => {
     const socket = new Socket();
     socket.encrypted = true;
     const req = new IncomingMessage(socket);
     req.url = url; req.method = method;
     const payload = body === undefined ? null : JSON.stringify(body);
-    req.headers = { host: 'dash.example', origin: 'https://dash.example', cookie, ...(payload ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } : {}) };
+    req.headers = { host: 'dash.example', origin: 'https://dash.example', cookie, ...extraHeaders, ...(payload ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } : {}) };
     const res = new ServerResponse(req);
     const chunks = [];
     res.write = function (chunk) { if (chunk) chunks.push(Buffer.from(chunk)); return true; };
@@ -234,6 +252,90 @@ test('browsing, playback, the media proxy and watch state go through the Plex so
   // Signing out stops the transcode the source started.
   assert.equal((await request('/api/auth/logout', { method: 'POST', cookie })).status, 200);
   assert.equal(callsTo('/video/:/transcode/universal/stop').at(-1).url.searchParams.get('session'), sessionId);
+});
+
+// Sign-in is rate limited, so the live TV tests share one session.
+let liveCookie = null;
+const liveSession = async () => (liveCookie ??= await signIn());
+
+test('live TV: the DVR\'s mapped channels and its guide come from Plex', async () => {
+  const cookie = await liveSession();
+  assert.deepEqual((await request('/api/library/live/available', { cookie })).json, { enabled: true });
+  const channels = (await request('/api/library/live/channels', { cookie })).json;
+  assert.equal(channels.enabled, true);
+  assert.deepEqual(channels.channels.map(channel => [channel.id, channel.number, channel.name]), [['25-003', '003', 'KNTV'], ['25-038', '038', 'ESPN']],
+    'only channels that are on, and that the lineup names, in channel order');
+  const guide = (await request('/api/library/live/guide?ids=25-038,25-003&start=0&end=7000000', { cookie })).json.channels;
+  assert.deepEqual(guide['25-003'].programs.map(program => [program.title, program.start, program.end]), [['The Show: Pilot', 1_000_000, 4_600_000]], 'an airing outside the window is left out');
+  assert.deepEqual(guide['25-038'].programs.map(program => [program.title, program.description, program.start]), [['A Film', '', 2_000_000], ['The Show: Pilot', 'It begins', 5_000_000]], 'in order of start');
+  const grid = calls.findLast(call => call.url.pathname === '/tv.plex.providers.epg.cloud:25/grid').url.searchParams;
+  assert.equal(grid.get('type'), '1,2,4');
+  assert.equal(grid.get('beginsAt<'), '7000');
+  assert.equal(grid.get('endsAt>'), '0');
+  assert.equal((await request('/api/library/live/guide?ids=nope&start=0&end=1000', { cookie })).status, 400);
+});
+
+test('live TV: one screen at a time uses the tuner, and a second is told so without tuning', async () => {
+  const cookie = await liveSession();
+  const asScreen = (screen, playbackId) => request(`/api/library/live/stream?channelId=25-038&playbackId=${playbackId}`, { cookie, headers: { 'x-player-screen': screen } });
+  const first = await asScreen('screen-aaaaaaaa', 'plex-cap-a');
+  assert.equal(first.status, 200);
+  const tunes = callsTo('/livetv/dvrs/25/channels/abc-espn/tune').length;
+  const second = await asScreen('screen-bbbbbbbb', 'plex-cap-b');
+  assert.equal(second.status, 503);
+  assert.equal(second.json.code, 'TUNER_UNAVAILABLE');
+  assert.match(second.json.error, /in use by another screen/);
+  assert.equal(callsTo('/livetv/dvrs/25/channels/abc-espn/tune').length, tunes, 'the second screen does not tune');
+  // The first screen leaving frees it for the other.
+  assert.equal((await request('/api/playback/usage', { method: 'POST', cookie, headers: { 'x-player-screen': 'screen-aaaaaaaa' }, body: { playbackId: 'plex-cap-a', state: 'stopped', leave: true } })).status, 200);
+  const third = await asScreen('screen-bbbbbbbb', 'plex-cap-c');
+  assert.equal(third.status, 200);
+  await request('/api/playback/usage', { method: 'POST', cookie, headers: { 'x-player-screen': 'screen-bbbbbbbb' }, body: { playbackId: 'plex-cap-c', state: 'stopped', leave: true } });
+});
+
+test('live TV: a channel is tuned once, streamed as one MPEG-TS, kept alive, and leaving tells Plex the session stopped', async () => {
+  const cookie = await liveSession();
+  const tunedBefore = callsTo('/livetv/dvrs/25/channels/abc-espn/tune').length;
+  const stream = await request('/api/library/live/stream?channelId=25-038&playbackId=plex-live', { cookie });
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers['content-type'], 'video/mp2t');
+  assert.equal(stream.bytes, 188, "the transcoder's playlist is followed to its segments");
+  const tunes = callsTo('/livetv/dvrs/25/channels/abc-espn/tune').slice(tunedBefore);
+  assert.equal(tunes.length, 1, 'a channel is tuned once: a second tune can take a second tuner');
+  assert.equal(tunes[0].options.method, 'POST', 'the channel is named by its key, not its number');
+  const identifier = tunes[0].options.headers['X-Plex-Session-Identifier'];
+  assert.ok(identifier, 'the viewer\'s own session identifier goes with the tune');
+  const asked = callsTo('/video/:/transcode/universal/start.m3u8').at(-1).url.searchParams;
+  assert.equal(asked.get('path'), '/livetv/sessions/11111111-2222-3333-4444-555555555555', 'the transcoder is asked for the session, as Plex clients do');
+  assert.equal(asked.get('X-Plex-Session-Identifier'), identifier, 'and ties its request to the same session');
+  // The video is converted to the tier's size, frame rate and bitrate (the default tier here is high: 720p, 30 frames a second);
+  // a live channel has no stream details for the server to check, so it would pass the tuner's video on unchanged otherwise.
+  assert.equal(asked.get('directStream'), '0');
+  assert.equal(asked.get('videoResolution'), '1280x720');
+  assert.match(asked.get('X-Plex-Client-Profile-Extra'), /video\.frameRate&value=30/);
+  // The page leaving tells Plex the session stopped, which lets the tuner go.
+  const stops = () => callsTo('/:/timeline').filter(call => call.url.searchParams.get('state') === 'stopped').length;
+  const before = stops();
+  assert.equal((await request('/api/playback/usage', { method: 'POST', cookie, body: { playbackId: 'plex-live', state: 'stopped', leave: true } })).status, 200);
+  assert.equal(stops(), before + 1);
+  const stopped = callsTo('/:/timeline').findLast(call => call.url.searchParams.get('state') === 'stopped').url.searchParams;
+  assert.equal(stopped.get('key'), '/livetv/sessions/11111111-2222-3333-4444-555555555555');
+  assert.equal(stopped.get('ratingKey'), '777');
+  assert.equal(stopped.get('X-Plex-Session-Identifier'), identifier);
+  assert.ok(callsTo('/video/:/transcode/universal/stop').length >= 1, 'and its transcode is stopped');
+  // A channel the server cannot tune is a clear, retryable failure, not an empty stream.
+  const refused = await request('/api/library/live/stream?channelId=25-003&playbackId=plex-live-2', { cookie });
+  assert.equal(refused.status, 503);
+  assert.equal(refused.json.code, 'TUNER_UNAVAILABLE');
+  assert.match(refused.json.error, /could not be tuned/);
+  assert.equal(refused.headers['retry-after'], '5');
+  assert.equal(callsTo('/livetv/dvrs/25/channels/abc-nbc/tune').length, 1, 'and is not asked again');
+  // A channel that just failed is not tuned again for a while: each tune puts a session on the server.
+  const again = await request('/api/library/live/stream?channelId=25-003&playbackId=plex-live-2b', { cookie });
+  assert.equal(again.status, 503);
+  assert.match(again.json.error, /a moment ago/);
+  assert.equal(callsTo('/livetv/dvrs/25/channels/abc-nbc/tune').length, 1, 'without asking the server');
+  assert.equal((await request('/api/library/live/stream?channelId=99-999&playbackId=plex-live-3', { cookie })).status, 404);
 });
 
 test('Plex playlists are bounded at stream start and in the media proxy', async () => {

@@ -33,15 +33,16 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   // possibly server-cached response where that ambiguity is risky --
   // sending a distinct, per-profile identifier removes it rather than
   // relying on Plex keying correctly off the token alone.
-  async function plexApi(path) {
-    const headers = { Accept: 'application/json', 'X-Plex-Token': token, ...plexDeviceHeaders(productName) };
+  async function plexApi(path, { method = 'GET', timeoutMs = 10000, headers: extra = {} } = {}) {
+    const headers = { Accept: 'application/json', 'X-Plex-Token': token, ...plexDeviceHeaders(productName), ...extra };
     if (clientId) headers['X-Plex-Client-Identifier'] = clientId;
     const res = await fetch(`${plexUrl}${path}`, {
+      method,
       headers,
       redirect: 'error',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) throw new Error(`Plex API ${res.status}: ${res.statusText}`);
+    if (!res.ok) throw Object.assign(new Error(`Plex API ${res.status}: ${res.statusText}`), { status: res.status });
     return res.json();
   }
 
@@ -597,8 +598,118 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
     return results;
   }
 
+  // ---- Live TV -------------------------------------------------------------
+  // Plex keeps a DVR (its tuners) and a guide provider for it. A channel is named here `<dvr>-<channel number>`, as the
+  // number the lineup gives it (such as 038).
+  const LIVE_CHANNEL = /^(\d{1,6})-([0-9A-Za-z]{1,20})$/;
+  const LIVE_CACHE_MS = 300000;
+  const LIVE_SESSION_PATH = /^\/livetv\/sessions\/[A-Za-z0-9-]{1,80}$/;
+  let dvrCache = null;
+  const lineupCache = new Map();
+  const guideCache = new Map();
+  async function liveDvrs() {
+    if (dvrCache && Date.now() - dvrCache.at < LIVE_CACHE_MS) return dvrCache.dvrs;
+    const data = await plexApi('/livetv/dvrs').catch(() => null);
+    const dvrs = (data?.MediaContainer?.Dvr || []).map(dvr => ({ key: String(dvr.key), epg: String(dvr.epgIdentifier || ''), lineups: [...new Set([...(dvr.Lineup || []).map(known => String(known.id || '')), String(dvr.lineup || '')].filter(Boolean))], title: String(dvr.lineupTitle || '') }));
+    dvrCache = { at: Date.now(), dvrs };
+    return dvrs;
+  }
+  // The channels a DVR has mapped to its tuners, with the lineup's names for them. A DVR can have several devices, each with
+  // its own lineup, so a channel can be tuned under more than one key; they are tried in turn.
+  async function liveLineup(dvr) {
+    const known = lineupCache.get(dvr.key);
+    if (known && Date.now() - known.at < LIVE_CACHE_MS) return known.channels;
+    const [epgs, full] = await Promise.all([
+      Promise.all(dvr.lineups.map(lineup => plexApi(`/livetv/epg/channels?${new URLSearchParams({ lineup })}`).catch(() => null))),
+      plexApi(`/livetv/dvrs/${dvr.key}`),
+    ]);
+    const byKey = new Map(epgs.flatMap(epg => epg?.MediaContainer?.Channel || []).map(channel => [channel.key, channel]));
+    const byNumber = new Map();
+    for (const device of full?.MediaContainer?.Dvr?.[0]?.Device || []) {
+      for (const mapping of device.ChannelMapping || []) {
+        const channel = byKey.get(mapping.channelKey);
+        const number = String(mapping.lineupIdentifier || '');
+        if (mapping.enabled !== '1' || !channel || !LIVE_CHANNEL.test(`${dvr.key}-${number}`)) continue;
+        const entry = byNumber.get(number) || { id: `${dvr.key}-${number}`, number, name: String(channel.callSign || channel.title || ''), keys: [] };
+        if (!entry.keys.includes(String(mapping.channelKey))) entry.keys.push(String(mapping.channelKey));
+        byNumber.set(number, entry);
+      }
+    }
+    const channels = [...byNumber.values()].sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+    lineupCache.set(dvr.key, { at: Date.now(), channels });
+    return channels;
+  }
+  // Tunes a channel: the server opens a tuner and answers with the live session, which the transcoder then plays.
+  // `sessionIdentifier` is this viewer's own, sent here and on every later request about the session, so the server ties
+  // them together. A tune is asked once per key and never repeated for the same one: a second tune can take a second
+  // tuner. A channel that one device cannot tune may be tunable on another, so each of its keys is tried in turn.
+  async function liveTune(channelId, sessionIdentifier) {
+    const match = LIVE_CHANNEL.exec(String(channelId));
+    const dvr = match && (await liveDvrs()).find(known => known.key === match[1]);
+    const channel = dvr && (await liveLineup(dvr)).find(known => known.id === channelId);
+    if (!channel) throw Object.assign(new Error('That channel is not available'), { status: 404 });
+    let reason = '';
+    // A channel that will not tune is given up on after about 35 seconds in all, not that long for each device.
+    const until = Date.now() + 35000;
+    for (const key of channel.keys) {
+      let data;
+      if (Date.now() >= until) { reason ||= 'Plex timeout'; break; }
+      try {
+        data = await plexApi(`/livetv/dvrs/${dvr.key}/channels/${key}/tune`, { method: 'POST', timeoutMs: Math.max(5000, until - Date.now()), headers: { 'X-Plex-Session-Identifier': sessionIdentifier } });
+      } catch (error) {
+        // Busy (409 or 503) or not answering: the tune may still have started on the server, so no other device is asked
+        // (that could hold a second tuner). Only a plain refusal, below, tries the channel's other key.
+        if ([409, 503].includes(error.status) || error.name === 'TimeoutError') { reason = `Plex ${error.status || 'timeout'}`; break; }
+        throw error;
+      }
+      const container = data?.MediaContainer || {};
+      const metadata = container.MediaSubscription?.[0]?.MediaGrabOperation?.[0]?.Metadata || container.Metadata?.[0];
+      const sessionPath = LIVE_SESSION_PATH.test(String(metadata?.key || '')) ? String(metadata.key) : null;
+      if (!container.message && sessionPath) return { sessionPath, ratingKey: String(metadata.ratingKey || ''), duration: Number(metadata.duration) || 0 };
+      reason = String(container.message || 'no session in the answer').slice(0, 120);
+    }
+    throw Object.assign(new Error(reason || 'No tuner could tune this channel'), { status: 503, tuner: true });
+  }
+  const liveAvailable = async () => (await liveDvrs()).length > 0;
+  async function liveChannels() {
+    const dvrs = await liveDvrs();
+    if (!dvrs.length) return { enabled: false, channels: [] };
+    const lists = await Promise.all(dvrs.map(liveLineup));
+    return { enabled: true, channels: lists.flat().map(({ id, number, name }) => ({ id, number, name, now: null })) };
+  }
+  // What is on between two times (milliseconds) for some channels: { [channelId]: [{ title, description, start, end }] }.
+  async function liveGuide(channelIds, startMs, endMs) {
+    const guide = Object.fromEntries(channelIds.map(id => [id, []]));
+    const dvrs = await liveDvrs();
+    for (const dvr of dvrs) {
+      const wanted = new Map();
+      for (const channel of await liveLineup(dvr)) if (channelIds.includes(channel.id)) for (const key of channel.keys) wanted.set(key, channel.id);
+      if (!wanted.size) continue;
+      const begin = Math.floor(startMs / 1000), end = Math.ceil(endMs / 1000);
+      const cacheKey = `${dvr.key}:${Math.floor(begin / 300)}:${Math.ceil(end / 300)}`;
+      let items = guideCache.get(cacheKey);
+      if (!items || Date.now() - items.at > 120000) {
+        // Movies and episodes airing in the window, on every channel; the guide is the same for all of a viewer's channels.
+        const grid = await plexApi(`/${dvr.epg}/grid?${new URLSearchParams({ type: '1,2,4', 'beginsAt<': String(end), 'endsAt>': String(begin), 'X-Plex-Container-Size': '6000' })}`);
+        items = { at: Date.now(), list: grid?.MediaContainer?.Metadata || [] };
+        if (guideCache.size >= 20) guideCache.delete(guideCache.keys().next().value);
+        guideCache.set(cacheKey, items);
+      }
+      for (const item of items.list) {
+        const title = String(item.grandparentTitle ? `${item.grandparentTitle}: ${item.title}` : item.title || '');
+        for (const media of item.Media || []) {
+          const id = wanted.get(media.channelIdentifier);
+          if (!id || !(media.beginsAt < end && media.endsAt > begin)) continue;
+          guide[id].push({ title, description: String(item.summary || ''), start: media.beginsAt * 1000, end: media.endsAt * 1000 });
+        }
+      }
+    }
+    for (const programs of Object.values(guide)) programs.sort((a, b) => a.start - b.start);
+    return guide;
+  }
+
   return {
-    subtitleTracks, subtitleText, selectSubtitle, audioTracks, lyricTracks, lyricText, playlists, playlistItems, similarArtists, popularTracks, similarTracks,
+    liveAvailable, liveChannels, liveGuide, liveTune, isLiveChannel: id => LIVE_CHANNEL.test(id), subtitleTracks, subtitleText, selectSubtitle, audioTracks, lyricTracks, lyricText, playlists, playlistItems, similarArtists, popularTracks, similarTracks,
     libraries, libraryItems, showEpisodes, showSeasons, seasonEpisodes, itemDetails, hubContinueWatching, recentlyAdded, recommendedHubs, search, thumbnailUpstreamUrl,
     accounts, historyForAccount, continueWatchingForAccount,
   };

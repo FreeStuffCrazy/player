@@ -3,6 +3,7 @@
 // It produces the same item shapes as the Plex source, so the pages don't
 // care which backend they're showing.
 
+import { createReleaser } from './tuner-release.js';
 import crypto from 'node:crypto';
 import { QUALITY_TIERS, QUALITY_LEVELS, normalizeQuality, qualityTiers } from './public/engine/quality-tiers.js';
 import { parseCookies, safeError, readBodyText } from './security.js';
@@ -28,6 +29,9 @@ const MUSIC_MIN_BITRATE = 64_000;
 // The older car screen's sound output needs 48 kHz; see `rate` below.
 const MUSIC_SAMPLE_RATE = '48000';
 const ID = /^[0-9a-f]{32}$/;
+// A live stream's and a play session's ids come in more than one form.
+const LIVE_ID = /^[A-Za-z0-9_.:-]{1,300}$/; // (a live stream's id is long: it names the tuner and the channel)
+const LIVE_STREAM_PATH = /^\/?videos\/[0-9a-f-]{32,36}\/stream\.ts$/i;
 // Media paths a viewer may fetch through /proxy/, relative to the server.
 // The thumbnails shown when scrubbing (Trickplay) are listed in the master playlist as image streams. The player has
 // no use for them, they are not media this proxy serves, and their playlists carry no play session, so they are
@@ -640,6 +644,16 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     };
   }
 
+  // Whether each signed-in account's server has Live TV, and when that was asked.
+  const liveAvailability = new Map();
+
+  // A guide entry as the page shows it.
+  const liveProgram = program => ({
+    title: String(program.EpisodeTitle ? `${program.Name}: ${program.EpisodeTitle}` : program.Name || ''),
+    description: String(program.Overview || ''),
+    start: Date.parse(program.StartDate), end: Date.parse(program.EndDate),
+  });
+
   // Which ids are music artists, so an artist is not looked up again each time its page is opened.
   const kindOfId = new Map();
 
@@ -916,6 +930,40 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
           thumbnail: thumbnailUrl(item, 'Primary', 'poster'),
         }));
       },
+      // Whether the server has Live TV turned on (asked of every browse page, so the answer is kept for a few minutes).
+      async liveAvailable() {
+        const key = accountKeyOf(credential);
+        const known = liveAvailability.get(key);
+        if (known && Date.now() - known.at < 300000) return known.enabled;
+        const info = await api('/LiveTv/Info', { credential }).catch(() => null);
+        if (liveAvailability.size >= 500) liveAvailability.delete(liveAvailability.keys().next().value);
+        liveAvailability.set(key, { enabled: info?.IsEnabled === true, at: Date.now() });
+        return info?.IsEnabled === true;
+      },
+      // Live TV from the server's own tuners and guide: whether it is set up, and its channels.
+      async liveChannels() {
+        const info = await api('/LiveTv/Info', { credential }).catch(() => null);
+        if (!info?.IsEnabled) return { enabled: false, channels: [] };
+        const data = await api(`/LiveTv/Channels?${userQuery(credential, { AddCurrentProgram: 'true', EnableUserData: 'false', Limit: '1000' })}`, { credential });
+        return {
+          enabled: true,
+          channels: (data?.Items || []).map(channel => ({
+            id: channel.Id, number: String(channel.Number || channel.ChannelNumber || ''), name: channel.Name || '',
+            ...(channel.ImageTags?.Primary && ID.test(channel.Id || '') ? { logo: `/api/library/thumb?${new URLSearchParams({ path: `${channel.Id}/Primary`, width: '120', height: '90' })}` } : {}),
+            now: channel.CurrentProgram ? liveProgram(channel.CurrentProgram) : null,
+          })),
+        };
+      },
+      // What is on between two times (milliseconds) for some channels: { [channelId]: [{ title, description, start, end }] }.
+      async liveGuide(channelIds, start, end) {
+        const data = await api(`/LiveTv/Programs?${userQuery(credential, {
+          ChannelIds: channelIds.join(','), MinEndDate: new Date(start).toISOString(), MaxStartDate: new Date(end).toISOString(),
+          EnableTotalRecordCount: 'false', EnableImages: 'false', SortBy: 'StartDate', Limit: '2000',
+        })}`, { credential });
+        const guide = Object.fromEntries(channelIds.map(id => [id, []]));
+        for (const program of data?.Items || []) if (guide[program.ChannelId]) guide[program.ChannelId].push(liveProgram(program));
+        return guide;
+      },
       // Per library, so the page can show each library's own row:
       // in-progress items first, then the next episode of shows being watched.
       async continueWatching() {
@@ -976,7 +1024,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
 
   // What the MCU2 (and Ultra) can decode: 8-bit H.264 within
   // the tier's size and frame rate, stereo AAC, in TS segments.
-  function deviceProfile(quality, tier, maxBitrate) {
+  function deviceProfile(quality, tier, maxBitrate, protocol = 'hls') {
     const settings = QUALITY_TIERS[quality];
     const [width, height] = tier.videoResolution.split('x');
     return {
@@ -985,7 +1033,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       MaxStaticBitrate: maxBitrate,
       DirectPlayProfiles: [],
       TranscodingProfiles: [{
-        Container: 'ts', Type: 'Video', VideoCodec: 'h264', AudioCodec: 'aac', Protocol: 'hls',
+        Container: 'ts', Type: 'Video', VideoCodec: 'h264', AudioCodec: 'aac', Protocol: protocol,
         Context: 'Streaming', MaxAudioChannels: '2', MinSegments: 1, BreakOnNonKeyFrames: false,
       }],
       CodecProfiles: [{
@@ -1131,6 +1179,89 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     res.send(rewritePlaylist(await readBodyText(upstream, PLAYLIST_LIMIT), master, playSessionId, server));
   }
 
+  // A channel's live stream: the server's own transcode of what its tuner is receiving, as one continuous MPEG-TS
+  // (which the player's live mode reads), kept open until the viewer leaves. Returns the server's response.
+  async function startLive(req, { channelId, state }) {
+    const credential = credentialFor(req);
+    const server = serverOf(credential);
+    const capKbps = server.maxBitrateKbps;
+    const asked = QUALITY_LEVELS.includes(req.query.quality) ? req.query.quality : 'high';
+    const quality = capKbps && asked === 'ultra' ? 'high' : normalizeQuality(asked);
+    const tier = { ...qualityTiers(config.plex.videoBitrate)[quality] };
+    if (capKbps) tier.videoBitrate = Math.max(300, Math.min(tier.videoBitrate, capKbps - AUDIO_BITRATE / 1000));
+    const videoBitrate = tier.videoBitrate * 1000;
+    const params = userQuery(credential, {
+      maxStreamingBitrate: String(videoBitrate + AUDIO_BITRATE), enableDirectPlay: 'false', enableDirectStream: 'false',
+      enableTranscoding: 'true', autoOpenLiveStream: 'true',
+    });
+    const info = await api(`/Items/${channelId}/PlaybackInfo?${params}`, {
+      credential, method: 'POST', timeoutMs: 30000,
+      body: { DeviceProfile: deviceProfile(quality, tier, videoBitrate + AUDIO_BITRATE, 'http') },
+    });
+    const source = info?.MediaSources?.[0];
+    const playSessionId = info?.PlaySessionId;
+    const liveStreamId = source?.LiveStreamId;
+    if (!source?.TranscodingUrl || !LIVE_ID.test(playSessionId || '') || !LIVE_ID.test(liveStreamId || '')) {
+      if (LIVE_ID.test(liveStreamId || '')) await closeLiveStream({ accessToken: credential.accessToken, deviceId: credential.deviceId, serverUrl: credential.serverUrl, liveStreamId });
+      const error = new Error('This channel cannot be streamed');
+      error.status = 502;
+      throw error;
+    }
+    // Remembered before the stream is asked for, so that leaving at any point lets the tuner go.
+    state.active = { source: id, sessionId: playSessionId, itemId: channelId, accessToken: credential.accessToken, deviceId: credential.deviceId, serverUrl: credential.serverUrl, kind: 'live', liveStreamId };
+    const serverPath = new URL(server.url).pathname.replace(/^\/+|\/+$/g, '');
+    let path = source.TranscodingUrl.replace(/^\/+/, '');
+    if (serverPath && path.startsWith(`${serverPath}/`)) path = path.slice(serverPath.length + 1);
+    const url = new URL(path, `${server.url}/`);
+    // Only this server's own stream path, as a playlist's entries are checked in rewritePlaylist.
+    if (url.protocol !== new URL(server.url).protocol || url.host !== new URL(server.url).host || !LIVE_STREAM_PATH.test(url.pathname.slice(new URL(server.url).pathname.replace(/\/$/, '').length))) {
+      throw new Error('Unexpected Jellyfin live stream address');
+    }
+    for (const key of [...url.searchParams.keys()]) if (/^api_?key$/i.test(key)) url.searchParams.delete(key);
+    url.searchParams.set('DeviceId', credential.deviceId);
+    // A live channel has no stream details for the server to compare with the profile's limits, so left to itself it passes the
+    // tuner's video on as it is (720p at 60 frames a second for a sports channel, whatever the tier). The tier's size and frame
+    // rate are asked for outright, and the video is not passed on.
+    const limits = QUALITY_TIERS[quality];
+    for (const [name, value] of Object.entries({ MaxFramerate: String(limits.fps), MaxWidth: String(limits.width), MaxHeight: String(limits.height), VideoBitrate: String(videoBitrate), AudioBitrate: String(AUDIO_BITRATE), AllowVideoStreamCopy: 'false' })) url.searchParams.set(name, value);
+    // Only the wait for the server to start sending is limited; the stream itself runs until the viewer leaves.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const upstream = await server.fetch(url, {
+        headers: { Authorization: authorization({ deviceId: credential.deviceId, token: credential.accessToken }) },
+        redirect: 'error', signal: controller.signal,
+      });
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel();
+        // A server that cannot start the stream (a tuner in use, or a channel it cannot decode) is a channel that could not be tuned.
+        const error = new Error(`Jellyfin live stream ${upstream.status}`);
+        error.status = 502;
+        error.tuner = upstream.status >= 500;
+        throw error;
+      }
+      return { upstream };
+    } catch (error) {
+      // Not answering in time is the same: the server is waiting on a tuner.
+      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') error.tuner = true;
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  // Closing a live stream lets its tuner go. If that fails it is kept and tried again, since a tuner held for no one is a
+  // tuner no one else can use.
+  const tunerReleaser = createReleaser({ onGiveUp: () => console.error('Gave up closing a Jellyfin live stream') });
+  setInterval(() => tunerReleaser.sweep().catch(() => {}), 15000).unref();
+  async function closeLiveStream(active) {
+    await tunerReleaser.release(`live:${active.liveStreamId}`, async () => {
+      const response = await request(`/LiveStreams/Close?${new URLSearchParams({ liveStreamId: active.liveStreamId })}`, {
+        credential: { accessToken: active.accessToken, deviceId: active.deviceId, serverUrl: active.serverUrl }, method: 'POST', timeoutMs: 5000,
+      });
+      await response.body?.cancel();
+      if (!response.ok && response.status !== 404) throw new Error(`Jellyfin ${response.status}`);
+    });
+  }
+
   async function proxyMedia(req, res, { ownsSession }) {
     try {
       const credential = credentialFor(req);
@@ -1170,6 +1301,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
 
   async function stopStream(active) {
     if (!active?.sessionId) return;
+    if (active.liveStreamId) await closeLiveStream(active);
     const params = new URLSearchParams({ deviceId: active.deviceId, playSessionId: active.sessionId });
     try {
       const response = await request(`/Videos/ActiveEncodings?${params}`, {
@@ -1251,6 +1383,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     watchState,
     playback: {
       start: startStream,
+      startLive,
       proxy: proxyMedia,
       stop: stopStream,
       directCapable: () => false,
