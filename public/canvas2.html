@@ -718,6 +718,13 @@
       document.getElementById('syncBtn').hidden = isLive || musicPage;
       // While Link is on, this screen follows another and its own playback controls are off.
       let syncLocked = false;
+      // Say this screen is open and what it plays, so another can list it to link to (not music, which is never followed).
+      // From the start, not once the video is up: a controller that has just left its browse page is kept for only a few
+      // seconds, and a slow start must not lose the screens it controls.
+      if (!embedded && !musicPage && !isLive) startPresence(() => document.getElementById('titleDisplay')?.textContent?.trim() || 'a video');
+      // The link watch below starts once the page is ready. Until then a plain ask keeps a link to a controller alive
+      // (a controlled screen is unlinked after a while without asking).
+      const linkKeepAlive = embedded ? null : setInterval(() => { fetch('/api/library/peer-link', { cache: 'no-store' }).catch(() => {}); }, 3000);
       // Lyrics of the track playing (music): the sets it has, the one shown, its lines, and the line lit now.
       const lyricState = { open: false, sets: [], index: 0, data: null, active: -1, els: [], loadedFor: null, userScrolledAt: 0 };
       // randomUUID exists only on secure pages; getRandomValues works everywhere.
@@ -1398,9 +1405,10 @@
           setPinned(state !== 'playing');
           if (isLive) updateLiveLabel(state);
           queueMicrotask(() => reportPlaybackState(state === 'playing' ? 'playing' : state === 'ended' ? 'stopped' : 'paused'));
-          // Where this screen is is told as soon as it plays or pauses (and so after every seek), not at the next
-          // 10-second report: a screen linked to this one follows from it. (Early on, the page is not ready to say.)
-          if (!isLive && progressReady && (state === 'playing' || state === 'paused')) queueMicrotask(() => { try { reportProgress(state); } catch { /* not ready yet */ } });
+          // Where this screen is is told as soon as it plays, pauses or runs short of video (and so after every seek), not
+          // at the next 10-second report: a screen linked to this one follows from it, and one that is waiting for more
+          // video is not moving. (Early on, the page is not ready to say.)
+          if (!isLive && progressReady && (state === 'playing' || state === 'paused' || state === 'buffering')) queueMicrotask(() => { try { reportProgress(state); } catch { /* not ready yet */ } });
           if (isLive && state === 'error') scheduleLiveReconnect();
           if (!isLive && state === 'ended' && !syncLocked) startNextCountdown();
           else if (state !== 'ended') leaveNextCountdown();
@@ -2565,10 +2573,20 @@
       // say so in its user agent).
       const deviceKind = isTeslaBrowser() || looksLikeCarBrowser() ? 'tesla' : 'browser';
       let reportInFlight = false;
-      let queuedReport = null; // the latest report asked for while another was on its way
+      let queuedReport = null; // the latest report asked for while another was on its way: { state, force }
       // The clock is not where the viewer was until the resume has been applied: a report before then would save 0.
       let progressReady = false;
-      function reportProgress(state, { useBeacon = false } = {}) {
+      let pictureChecks = 0;
+      // Whether this screen has a picture up (the Canvas player has drawn a frame, or the video element has one to show):
+      // what a controller waiting for this screen is waiting for.
+      // Once it has been, it stays so: the Canvas player clears its own flag at every seek, and a screen that jumps to keep
+      // in step must not look as if it had lost its picture (the screen it follows would stop to wait for it, over and over).
+      let pictureWasUp = false;
+      const pictureUp = () => {
+        if (!pictureWasUp) pictureWasUp = typeof player.firstVideoRendered === 'boolean' ? player.firstVideoRendered : video.readyState >= 2;
+        return pictureWasUp;
+      };
+      function reportProgress(state, { useBeacon = false, force = false } = {}) {
         if (!itemKey) return;
         const timeMs = Math.round(player.clock.currentTime * 1000);
         // Only a repeat is skipped. A report that says something new always goes: the media server goes on
@@ -2576,13 +2594,16 @@
         // one (the clock had not moved, or the viewer had skipped back past the last mark) left it playing on and
         // saving a place further along than where the viewer left.
         // (A jump back of more than two seconds is a skip back, so it goes too.)
-        if (state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) return;
+        // (And what was asked for meanwhile, if it was something else, is out of date: this is what the screen is doing now.)
+        // (Unless it is forced: the picture coming up is news even when nothing else has changed.)
+        if (!force && state === lastReportedState && timeMs <= lastReportedMs && timeMs > lastReportedMs - 2000) { queuedReport = null; return; }
         // One report at a time; a newer one asked for meanwhile goes when this is done, not lost.
-        if (!useBeacon && reportInFlight) { queuedReport = state; return; }
+        // (A forced one stays forced when it is queued: it is the picture coming up, which a repeat of the state would hide.)
+        if (!useBeacon && reportInFlight) { queuedReport = { state, force: force || queuedReport?.force === true }; return; }
         lastReportedMs = timeMs;
         lastReportedState = state;
         const durationMs = Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : undefined;
-        const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind, ...(isMusic ? { music: true } : {}) };
+        const body = { ratingKey: itemKey, timeMs, state, durationMs, device: deviceKind, shown: pictureUp(), ...(isMusic ? { music: true } : {}) };
         if (useBeacon && navigator.sendBeacon) {
           navigator.sendBeacon('/api/library/progress', new Blob([JSON.stringify(body)], { type: 'application/json' }));
         } else {
@@ -2601,7 +2622,7 @@
             .catch(() => {})
             .finally(() => {
               reportInFlight = false;
-              if (queuedReport) { const next = queuedReport; queuedReport = null; try { reportProgress(next); } catch { /* the next timer one will do */ } }
+              if (queuedReport) { const next = queuedReport; queuedReport = null; try { reportProgress(next.state, { force: next.force }); } catch { /* the next timer one will do */ } }
             });
         }
       }
@@ -2852,6 +2873,18 @@
       }
 
       progressReady = true;
+      // Said once the resume is in, so a controller waiting for this screen knows it is up (a screen that has to wait for
+      // a tap to start would otherwise say nothing until then).
+      if (!isLive && (player.state === 'playing' || player.state === 'paused')) { try { reportProgress(player.state); } catch { /* the next one will do */ } }
+      // ...and again the moment the picture is up, which is later (and may change nothing else that is reported).
+      if (!isLive && !embedded && !pictureUp()) {
+        const pictureWatch = setInterval(() => {
+          if (pictureUp() || !player || ++pictureChecks > 240) {
+            clearInterval(pictureWatch);
+            if (pictureUp() && (player.state === 'playing' || player.state === 'paused' || player.state === 'buffering')) { try { reportProgress(player.state === 'buffering' ? 'paused' : player.state, { force: true }); } catch { /* the next one will do */ } }
+          }
+        }, 250);
+      }
       if (isLive && !showingStillImage) updateLiveLabel(player.state);
       else if (!isLive) timeLabel.textContent = `${fmtTime(player.clock.currentTime)} / ${fmtTime(player.duration)}`;
       log('loaded, autoplaying…');
@@ -2986,8 +3019,6 @@
       // screens than two they all follow the one that controls them.
       const syncBtn = document.getElementById('syncBtn');
       syncBtn.hidden = isLive || musicPage || isMusic || !itemKey;
-      // Say this screen is open and what it plays, so another can list it to link to (not music, which is never followed).
-      if (!embedded && !musicPage && !isLive) startPresence(() => document.getElementById('titleDisplay')?.textContent?.trim() || 'a video');
       // How long a seek takes to be playing again (seconds). A seek ends when the stream has restarted, but the
       // picture and sound only carry on once enough is buffered, and the other screen does not wait for that.
       // Learnt as Link is used (and kept for next time): it is the distance to aim ahead of the other screen.
@@ -2995,7 +3026,11 @@
       // second the lips are seen to be off, so aligning goes on until it is within a few hundredths.
       const SYNC_LATENCY_KEY = 'syncSeekLatency';
       const SYNC_TOLERANCE = 0.06; // aligning goes on until within this many seconds
-      const SYNC_RESYNC = 0.3; // a linked screen that has drifted further than this is aligned again
+      // A linked screen that has drifted further than this is aligned again, though not more often than every few seconds
+      // (each time is a jump, and a screen that is only a little out should not keep jumping).
+      const SYNC_RESYNC = 0.1;
+      const SYNC_REALIGN_MIN_MS = 4000;
+      let lastAlignAt = -Infinity;
       const SYNC_ATTEMPTS = 6;
       // The standard player (the video element, as in Safari on a phone) stalls for about a second after every seek,
       // so seeking again and again never catches up. It jumps only when far out, then runs a little faster or slower
@@ -3016,7 +3051,11 @@
       let syncBusy = false;
       let syncMisses = 0;
       let syncAway = 0; // polls in a row that found the other screen between videos
-      const SYNC_WAIT_AFTER = 2; // ...before this screen goes to the waiting page
+      // Between videos the controller is quiet for as long as its next page takes to load (several seconds on a slow
+      // screen). This screen pauses and waits at first, and goes to the waiting page only if that goes on for long: going
+      // at once made it reload twice for every video (to the waiting page, then to the video).
+      const SYNC_PAUSE_AFTER = 3; // polls (about a second each) before it pauses to wait
+      const SYNC_LEAVE_AFTER = 20; // ...and before it goes to the waiting page
       // What belongs to one video (the next page gets its own); the rest (quality, where Browse returns to) is kept.
       const ITEM_PARAMS = ['key', 'resume', 'paused', 'playback', 'name', 'subtitle', 'cc', 'audio', 'src', 'videoQueue', 'queue', 'recovery', 'live'];
 
@@ -3112,16 +3151,22 @@
           if (!res.ok) { if (++syncMisses >= SYNC_LOST_AFTER) endSync('Lost contact with the other screen. Link is off', { tellServer: false }); return; }
           syncMisses = 0;
           const peer = await res.json();
-          if (!peer?.linked) { endSync('The other screen let go, so Link is off', { tellServer: false }); return; }
+          if (!peer?.linked) { endSync('The other screen unlinked, so Link is off', { tellServer: false }); return; }
           syncControlledBy = peer.by?.label || '';
           // Busy catching up with a move of its own: look again next time.
           if (player.state === 'buffering' || playerSeeking()) return;
           // The controller has nothing playing (none yet, or it is between videos): this screen goes to the waiting
           // page, which opens what the controller plays next, however long that takes (the Link button there ends the wait).
           if (peer.waiting || peer.gone) {
-            if (++syncAway >= (peer.waiting ? 1 : SYNC_WAIT_AFTER)) { clearInterval(syncTimer); location.replace('/browse'); }
+            syncAway += 1;
+            if (syncAway === SYNC_PAUSE_AFTER) {
+              if (playerWantsPlay()) player.pause();
+              showBanner('Waiting for the other screen to play something…', { persist: true });
+            }
+            if (syncAway >= (peer.waiting ? SYNC_PAUSE_AFTER : SYNC_LEAVE_AFTER)) { clearInterval(syncTimer); location.replace('/browse'); }
             return;
           }
+          if (syncAway >= SYNC_PAUSE_AFTER) hideBanner();
           syncAway = 0;
           const knownAt = (sentAt + performance.now()) / 2;
           const there = peer.timeMs / 1000 + (peer.state === 'playing' ? (performance.now() - knownAt) / 1000 : 0);
@@ -3148,7 +3193,7 @@
           }
           if (!playerWantsPlay()) await player.play();
           const off = player.clock.currentTime - there;
-          if (syncLinked && Math.abs(off) > SYNC_RESYNC) await alignTo(peer, knownAt);
+          if (syncLinked && Math.abs(off) > SYNC_RESYNC && performance.now() - lastAlignAt >= SYNC_REALIGN_MIN_MS) { lastAlignAt = performance.now(); await alignTo(peer, knownAt); lastAlignAt = performance.now(); }
         } catch (err) {
           log(`link poll failed: ${err.message}`);
         } finally {
@@ -3185,7 +3230,7 @@
         syncTick();
       }
 
-      // The button: let go of the screen that controls this one, or pick a screen to control.
+      // The button: unlink from the screen that controls this one, or pick a screen to control.
       const linkControl = controlButton(syncBtn, {
         refresh: () => links.poll(),
         onBlocked: () => {
@@ -3196,14 +3241,46 @@
         },
         onRender: (list, note) => { syncControlling = list; setSyncTitle(note); },
       });
-      // Every couple of seconds, is another screen controlling this one (or has it let go)?
+      // The screens this one controls are still loading what this one plays: it waits here until they are up, so they
+      // start together and none has to jump to catch up. A screen that is stuck does not hold it for more than half a
+      // minute, and it only resumes what it paused itself.
+      const HOLD_MAX_MS = 30000;
+      let holding = false;
+      let holdFrom = 0;
+      const gaveUpOn = new Set(); // screens that did not load within HOLD_MAX_MS: left alone, rather than waited for again every 30 seconds
+      let holdCooldownUntil = 0; // after a wait, not again at once: whatever is wrong should not make this stop over and over
+      function holdForControlled(list) {
+        if (isLive || isMusic || syncLocked) return;
+        // A screen this has already waited for to the limit is not waited for again until it has come up (or gone).
+        for (const id of [...gaveUpOn]) if (!list.some(screen => screen.id === id && screen.loading)) gaveUpOn.delete(id);
+        const loading = list.filter(screen => screen.loading && !gaveUpOn.has(screen.id));
+        if (!holding) {
+          if (!loading.length || player.state !== 'playing' || performance.now() < holdCooldownUntil) return;
+          holding = true;
+          holdFrom = performance.now();
+          player.pause();
+          showBanner(`Waiting for ${loading.map(screen => screen.label).join(', ')} to load…`, { persist: true });
+          return;
+        }
+        if (player.state === 'playing') { holding = false; holdCooldownUntil = performance.now() + 10000; hideBanner(); return; } // started again by hand
+        if (loading.length && performance.now() - holdFrom < HOLD_MAX_MS) return;
+        holding = false;
+        holdCooldownUntil = performance.now() + 10000;
+        for (const screen of loading) gaveUpOn.add(screen.id);
+        hideBanner();
+        player.play();
+      }
+
+      // Every couple of seconds, is another screen controlling this one (or has it unlinked)?
       // (Not in the music player held by the browse page, which is not a screen of its own.)
+      clearInterval(linkKeepAlive);
       let ignoreLinksUntil = 0;
       // Arriving by the browser's Back (or a swipe) is leaving the link, not going on with it.
       let cameBack = performance.getEntriesByType?.('navigation')?.[0]?.type === 'back_forward';
       window.addEventListener('pageshow', ev => { if (ev.persisted) cameBack = true; });
       const links = embedded ? { poll() {} } : watchLinks(data => {
         linkControl.render(data.controlling || []);
+        holdForControlled(data.controlling || []);
         if (cameBack && data.linked) { cameBack = false; ignoreLinksUntil = performance.now() + 3000; stopBeingControlled().catch(() => {}); return; }
         cameBack = false;
         if (data.linked && !syncLinked && performance.now() >= ignoreLinksUntil) {

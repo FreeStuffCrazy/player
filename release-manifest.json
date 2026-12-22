@@ -113,6 +113,7 @@
   "test/watch-time-meter.test.js",
   "test/screen-id.test.js",
   "test/screen-positions.test.js",
+  "test/link-hold.test.js",
   "test/standard-screen.test.js",
   "test/release-security.test.js",
   "test/security.test.js",

@@ -13,8 +13,10 @@
 const PLAYING_FRESH_MS = 75000;
 // A paused screen reports once, when it paused, and its place does not move after that.
 const PAUSED_FRESH_MS = 30 * 60000;
-// A controlled screen asks about its controller about once a second; one that has stopped asking has gone.
-const LINK_FRESH_MS = 15000;
+// A controlled screen asks about its controller about once a second, but not while its next page is loading (it only
+// starts to once the video is up, which can take a while on a slow screen); one that has stopped asking for this long
+// has gone.
+const LINK_FRESH_MS = 30000;
 // A group has a few screens at most; this only stops a runaway client from growing the table.
 const MAX_SCREENS_PER_GROUP = 8;
 // An open page says it is there about every 20 seconds (a page in the background is slowed to about once a minute).
@@ -69,7 +71,7 @@ export function createScreenPositions({ now = Date.now } = {}) {
 
   // A progress report from a screen. A screen that has stopped is no longer playing anything; the screens it
   // controls wait for what it plays next.
-  function record(group, screen, { itemId, timeMs, state }) {
+  function record(group, screen, { itemId, timeMs, state, shown = false }) {
     if (!group || !screen) return;
     const at = now();
     if (state === 'stopped') {
@@ -89,7 +91,7 @@ export function createScreenPositions({ now = Date.now } = {}) {
     if (!screens) groups.set(group, screens = new Map());
     if (!screens.has(screen) && screens.size >= MAX_SCREENS_PER_GROUP) return;
     // (A position a screen reports is its own say; it is kept to what a video could be.)
-    screens.set(screen, { itemId: String(itemId), timeMs: Math.min(Math.max(0, timeMs), 86400000), state, at });
+    screens.set(screen, { itemId: String(itemId), timeMs: Math.min(Math.max(0, timeMs), 86400000), state, shown: shown === true, at });
   }
 
   // A page says it is open, and what to call it (for the list of screens to control).
@@ -198,11 +200,19 @@ export function createScreenPositions({ now = Date.now } = {}) {
     if (mine?.get(target)?.leader === controller) mine.delete(target);
   }
 
-  // The screens this one controls: [{ id, label }].
+  // The screens this one controls: [{ id, label, loading }]. A screen is loading while the video this one is playing
+  // is not yet up on it: it has not reported being on the same video with a picture showing (`shown`), so the
+  // controller can wait for it.
   function controlling(group, screen) {
     prune(group, now());
+    const lead = groups.get(group)?.get(screen);
     const found = [];
-    for (const [id, link] of links.get(group) ?? []) if (link.leader === screen) found.push({ id, label: labelOf(group, id) });
+    for (const [id, link] of links.get(group) ?? []) {
+      if (link.leader !== screen) continue;
+      const mine = groups.get(group)?.get(id);
+      const loading = Boolean(lead && lead.state !== GONE && !(mine && mine.itemId === lead.itemId && mine.shown));
+      found.push({ id, label: labelOf(group, id), loading });
+    }
     return found;
   }
 

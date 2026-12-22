@@ -102,14 +102,15 @@ const viewerFor = req => owner(sessionIdFor(req), screenFor(req));
 // Where each of an account's screens is in its video, so one screen can be brought to where another is.
 const screenPositions = createScreenPositions();
 setInterval(() => screenPositions.sweep(), 60000).unref();
-// The screens that link to each other are the ones signed in as the same person: the same profile of the same account
-// (a car's front and rear screens each sign in on their own, and two people of one household are not each other's
-// screens). With no profile or account to go by, the ones in the same session.
+// The screens that link to each other are the ones signed in as the same person: the same profile of the same
+// account on the same server (a car's front and rear screens each sign in on their own, and two people of one household
+// are not each other's screens). The account is the source's own (it names the server, so users of two servers who
+// share a user ID are apart), and does not depend on any limit plugin. With neither, the ones in the same session.
 const syncGroupFor = async req => {
   try {
     const source = sourceFor(req);
     const profile = source.auth.getSessionProfileId?.(req) || '';
-    const account = (await accountKeyForRequest(req)) || '';
+    const account = (await source.auth.getSessionAccountKey?.(req)) || '';
     if (profile) return `${source.id}|${account}|${profile}`;
     return account ? `${source.id}|${account}|` : sessionIdFor(req);
   } catch { return sessionIdFor(req); }
@@ -780,11 +781,14 @@ library.get('/peer-link', async (req, res) => {
 // Playback accounting uses /api/playback/usage; progress here is watch state only.
 library.post('/progress', async (req, res) => {
   const source = sourceFor(req);
-  const { ratingKey, timeMs, state, durationMs } = req.body || {};
+  const { ratingKey, timeMs, state, durationMs, shown } = req.body || {};
   if (!source.isValidId(String(ratingKey)) || !Number.isFinite(timeMs) || timeMs < 0) return res.status(400).json({ error: 'ratingKey and timeMs required' });
   const group = await syncGroupFor(req);
   // A screen playing music is not something to follow, and does not follow: it counts as not playing.
-  screenPositions.record(group, screenFor(req), { itemId: String(ratingKey), timeMs, state: req.body.music === true ? 'stopped' : state });
+  // A screen waiting for more video is where it is, not moving: the screens following it hold too.
+  screenPositions.record(group, screenFor(req), { itemId: String(ratingKey), timeMs, state: req.body.music === true ? 'stopped' : state === 'buffering' ? 'paused' : state, shown: shown === true });
+  // (That is all it is for: the media server is told only of playing, paused and stopped.)
+  if (state === 'buffering') return res.json({ ok: true });
   try {
     // Heartbeats are the only point mid-stream where we hear from an active
     // viewer, so this is also where a quota that ran out *during* playback

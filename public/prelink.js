@@ -18,13 +18,17 @@ function openPeer(peer) {
   location.href = `/canvas2?${params}`;
 }
 
-// Arriving by the browser's Back (or a swipe) means leaving the player: that lets go of the link, rather than
+// Arriving by the browser's Back (or a swipe) means leaving the player: that unlinks, rather than
 // having the page open the video again at once.
 function cameBackWatcher() {
   let letGo = performance.getEntriesByType?.('navigation')?.[0]?.type === 'back_forward';
-  window.addEventListener('pageshow', ev => { if (ev.persisted) letGo = true; });
+  window.addEventListener('pageshow', ev => {
+    if (!ev.persisted) return;
+    letGo = true;
+    opening = false; // a page restored from the cache is not on its way anywhere
+  });
   return {
-    // True once, when this page was arrived at by going back and a link is still on (which it then lets go of).
+    // True once, when this page was arrived at by going back and a link is still on (which it then unlinks from).
     take: linked => { const was = letGo && linked; letGo = false; if (was) stopBeingControlled().catch(() => {}); return was; },
   };
 }
@@ -46,6 +50,7 @@ export function setupLinkButton(button) {
   const label = button.querySelector('.label');
   let overlay = null;
   let overlayText = null;
+  let headerWasHidden = false;
 
   function showWaiting(by, gone) {
     if (!overlay) {
@@ -58,14 +63,23 @@ export function setupLinkButton(button) {
       overlay.head = head;
     }
     overlay.head.textContent = `Linked to ${by?.label || 'another screen'}`;
-    // Below the page header, so the Link button there stays in reach: tapping it lets go.
-    overlay.style.top = `${Math.max(0, Math.round(document.querySelector('.pageHeader')?.getBoundingClientRect().bottom ?? 0))}px`;
-    overlayText.textContent = gone ? 'It is choosing something else. This screen will play it too. Tap Link to let go.' : 'Waiting for it to play something. This screen will play it too. Tap Link to let go.';
+    overlayText.textContent = gone ? 'It is choosing something else. This screen will play it too. Tap Link to unlink.' : 'Waiting for it to play something. This screen will play it too. Tap Link to unlink.';
+    // Below the page header, so the Link button there stays in reach: tapping it unlinks. A show's own page hides the
+    // header (and with it the button): it is brought back for as long as this is up.
+    const header = document.querySelector('.pageHeader');
+    if (header && header.style.display === 'none') { header.style.display = ''; headerWasHidden = true; }
+    overlay.style.top = `${Math.max(0, Math.round(header?.getBoundingClientRect().bottom ?? 0))}px`;
     if (!overlay.isConnected) document.body.append(overlay);
   }
-  function hideWaiting() { overlay?.remove(); overlay = null; }
+  function hideWaiting() {
+    overlay?.remove();
+    overlay = null;
+    const header = document.querySelector('.pageHeader');
+    if (headerWasHidden && header) header.style.display = 'none';
+    headerWasHidden = false;
+  }
 
-  // Another screen controls this one: the button says so, and tapping it lets go.
+  // Another screen controls this one: the button says so, and tapping it unlinks.
   let controlledBy = null;
   const control = controlButton(button, {
     refresh: () => links.poll(),

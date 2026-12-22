@@ -94,6 +94,30 @@ test('a long jump starts the stream again there, a short one or one already load
   } finally { player.destroy(); }
 });
 
+test('a pause while a long jump is starting the stream again is kept', async () => {
+  const video = nativeVideo();
+  video.duration = 100;
+  video.readyState = 4;
+  video.buffered = { length: 1, start: () => 0, end: () => 10 };
+  video.paused = false;
+  const player = new StandardPlayer({ video });
+  try {
+    await player.load('/api/start', { urlForOffset: n => `/api/start?offset=${n}`, startOffset: 0, fullDuration: 100 });
+    video.paused = false;
+    const real = player.load.bind(player);
+    let loads = 0;
+    player.load = async (url, options) => { if (++loads === 1) player.pause(); return real(url, options); }; // the viewer pauses as the first new stream loads
+    let played = 0;
+    const play = player.play.bind(player);
+    player.play = async () => { played += 1; return play(); };
+    await player.seek(90);
+    assert.equal(played, 0, 'it was paused meanwhile, so it stays paused');
+    video.paused = false;
+    await player.seek(40); // a restart nobody pauses carries on
+    assert.equal(played, 1);
+  } finally { player.destroy(); }
+});
+
 test('a position the browser ignored because the video was not ready is set again when it is', async () => {
   const video = nativeVideo();
   video.duration = 100;

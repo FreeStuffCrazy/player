@@ -50,11 +50,11 @@ A domain is easiest. A public IP can use a browser-trusted certificate ([setup](
 
 In a Tesla, Canvas playback is the default. It needs HTTPS and is what lets a passenger watch while the car moves. Quality can be Auto, Ultra, High, Medium, or Low; if video keeps buffering in a Tesla, pick a lower one and see the [FAQ](FAQ.md#video-is-slow-or-keeps-buffering-in-a-tesla).
 
-The CC button in the player bar turns captions on or off. The [FAQ](FAQ.md) also covers captions, sound and steering wheel issues.
+The player has been tested on iOS (Safari on an iPhone), in the car and in desktop browsers. The CC button in the player bar turns captions on or off. The [FAQ](FAQ.md) also covers captions, sound and steering wheel issues.
 
 ## Playing on the rear screen
 
-The car must be in **Park** to start it. Once it is running, it keeps working.
+A Tesla's rear screen is a video screen of its own. Both screens can run the player: they can play different things, or be **linked** so that the front screen picks what the rear one shows (see [Controlling the rear screen from the front](#controlling-the-rear-screen-from-the-front)). Getting the player onto the rear screen takes a few steps, and the car must be in **Park** to start it. Once it is running, it keeps working.
 
 1. On the rear screen, switch to anything **except Theater**.
 2. On the front screen, open the browser and go to `player.freestuffcrazy.com` (or your own hosted player).
@@ -69,14 +69,23 @@ Follow the order: the rear screen has to be off Theater until the player is up o
 
 ### Controlling the rear screen from the front
 
-Once both screens are signed in as the same profile, the front screen can play on the rear one without anyone touching it.
+Once both screens are signed in as the same profile, the front screen can play on the rear one without anyone touching it. The driver (in Park) or a front passenger picks the video, and the rear screen shows it.
 
 1. On the front screen, tap the **Link** button (a chain icon) at the top of the browse page or the player.
 2. Choose the rear screen from the list. With only one other screen, Link just turns it on.
 3. The rear screen shows a waiting page. Choose a title on the front and press Play, and the rear screen plays it too, at the same place.
 4. Pause, play, skipping and scrubbing on the front follow on the rear, and so does the next episode. The rear screen's own controls are off while it is linked.
 
-Tap the Link button again to let go. It can be used from either screen: on the rear screen it reads **Linked** and lets go of the front. One screen can control several, but a screen can only be controlled by one at a time, and only screens signed in as the same profile appear in the list. If the front screen is closed, the rear one is let go within a few seconds. A linked screen uses Canvas playback when it can, which needs HTTPS, so the two stay within a fraction of a second of each other.
+Tap the Link button again to unlink. It can be used from either screen: on the rear screen it reads **Linked** and unlinks from the front. A screen can only be controlled by one screen at a time, and only screens signed in as the same profile appear in the list. If the front screen is closed, the rear one is unlinked within a few seconds. A linked screen uses Canvas playback when it can, which needs HTTPS, so the two stay within a fraction of a second of each other. That matters when only one screen's sound is on: the picture on the other should still match the words.
+
+### A phone or tablet as another screen
+
+The second screen does not have to be the car's rear screen. A phone or tablet can be a screen too: open the player in its browser, sign in with the same profile, and it appears in the Link list next to the rear screen. Link works the same way. It has been tried with Safari on an iPhone.
+
+- **Several screens at once.** One screen can control several, so a front screen can drive the rear screen, a phone and a tablet together, and they all follow it.
+- **Start with a tap.** Safari on an iPhone or iPad will not start a video until someone taps. A linked phone shows a **Tap to enable sound** button; tap it once and it carries on in step.
+- **How close the sync is.** With Canvas playback (HTTPS) a linked phone keeps within a fraction of a second. Without it, a browser plays the video with its own player, and the sync is looser: it can trail by a second or more.
+- **Fullscreen on an iPhone.** Safari cannot make the page fullscreen from a browser tab. The Fullscreen button says how: add the player to your Home Screen (Share, then Add to Home Screen) and open it from there. It then runs as an app with no browser around it.
 
 ## For developers
 

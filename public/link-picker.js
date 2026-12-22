@@ -49,7 +49,7 @@ async function fetchScreens() {
 }
 
 // Ask which screens to control: the ones ticked when Done is tapped are controlled, and the ones that were controlled
-// and are no longer ticked are let go. Resolves with { add: [{ id, label }], release: [{ id, label }] } or null when cancelled.
+// and are no longer ticked are unlinked. Resolves with { add: [{ id, label }], release: [{ id, label }] } or null when cancelled.
 function pickScreens(screens, failed) {
   return new Promise(resolve => {
     const style = (el, css) => { el.style.cssText = css; return el; };
@@ -151,7 +151,7 @@ export function watchLinks(onData, intervalMs = 2000) {
 }
 
 // The Link button: pick the screens to control (and let others go). `onBlocked` is asked first: when it returns true the
-// click was this screen's own business (letting go of its controller) and nothing is picked. Returns { render },
+// click was this screen's own business (unlinking from its controller) and nothing is picked. Returns { render },
 // to call with the list of screens this one controls.
 export function controlButton(button, { refresh = () => {}, onBlocked = () => false, onRender = () => {} } = {}) {
   let controlling = [];

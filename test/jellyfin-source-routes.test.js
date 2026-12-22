@@ -462,6 +462,15 @@ test('two people signed in to one Jellyfin server never see or control each othe
   await request(`/api/library/peer-link?screen=${C}`, { method: 'POST', cookie: kid, body: { release: true, target: B } });
   assert.equal((await asked(sam, B)).linked, true);
 
+  // A screen that has run short of video is where it is (the one following it holds), and the media server is not
+  // told: it only knows playing, paused and stopped.
+  assert.equal((await request(`/api/library/progress?screen=${A}`, { method: 'POST', cookie: sam, body: { ratingKey: MOVIE, timeMs: 5000, state: 'playing' } })).status, 200);
+  assert.equal((await asked(sam, B)).state, 'playing');
+  const before = calls.length;
+  assert.equal((await request(`/api/library/progress?screen=${A}`, { method: 'POST', cookie: sam, body: { ratingKey: MOVIE, timeMs: 6000, state: 'buffering' } })).status, 200);
+  assert.equal((await asked(sam, B)).state, 'paused', 'the screen following it holds');
+  assert.equal(calls.length, before, 'and the media server is told nothing');
+
   // Signed out, or from another site, none of it works.
   assert.equal((await request(`/api/library/screens?screen=${A}`)).status, 401);
   assert.equal((await request(`/api/library/peer-link?screen=${A}`, { method: 'POST', body: { on: false } })).status, 401);
