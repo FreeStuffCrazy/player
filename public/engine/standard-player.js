@@ -68,6 +68,7 @@ export class StandardPlayer {
     // Where this stream's own clock starts, in the video's time: a stream asked to start part-way (see load) counts
     // from there, and the clock the rest of the page sees is the video's.
     this.base = 0;
+    this.pauses = 0; // how many times it has been told to pause
     const player = this;
     this.clock = { get currentTime() { return video.currentTime + player.base; } };
     this.listeners = [];
@@ -161,9 +162,11 @@ export class StandardPlayer {
     // (A restart that failed must not make every later one fail too.)
     this.restarting = (this.restarting || Promise.resolve()).catch(() => {}).then(async () => {
       const playing = !this.video.paused;
+      const pausesBefore = this.pauses;
       const at = Math.max(0, Math.floor(time));
       await this.load(this.urlForOffset(at), { startOffset: at, fullDuration: this.fullDuration, urlForOffset: this.urlForOffset });
-      if (playing) await this.play();
+      // (Not if it was paused while the new stream was starting: that is the viewer's say.)
+      if (playing && this.pauses === pausesBefore) await this.play();
     });
     return this.restarting;
   }
@@ -240,7 +243,7 @@ export class StandardPlayer {
       else if (err.name !== 'AbortError') this.fail(err);
     }
   }
-  pause() { this.video.pause(); }
+  pause() { this.pauses += 1; this.video.pause(); }
   // The browser's video volume tops out at 1, so there is no boost here.
   setVolume(multiplier) { this.video.volume = Math.min(1, Math.max(0, Number.isFinite(multiplier) ? multiplier : 1)); }
   // Resolves once the browser has moved there (the Canvas player's seek resolves when its stream has restarted, so

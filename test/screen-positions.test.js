@@ -10,7 +10,7 @@ function setup() {
   const clock = { at: 1_000_000 };
   const positions = createScreenPositions({ now: () => clock.at });
   const open = (screen, label = 'Screen') => positions.seen('g1', screen, { label, title: '', activity: 'browsing' });
-  const play = (screen, timeMs = 1000, state = 'playing', itemId = '42', group = 'g1') => positions.record(group, screen, { itemId, timeMs, state });
+  const play = (screen, timeMs = 1000, state = 'playing', itemId = '42', group = 'g1', shown = false) => positions.record(group, screen, { itemId, timeMs, state, shown });
   return { clock, positions, open, play };
 }
 
@@ -91,7 +91,7 @@ test('the link lapses when the controlled screen stops asking, or the controller
   const a = setup();
   a.open(FRONT); a.open(REAR);
   a.positions.drive('g1', FRONT, REAR);
-  a.clock.at += 16_000;
+  a.clock.at += 31_000;
   a.open(FRONT); a.open(REAR);
   assert.equal(a.positions.follow('g1', REAR), null, 'it stopped asking');
   const b = setup();
@@ -208,4 +208,22 @@ test('a controller that is quiet for a while (a stall, or a page in the backgrou
   positions.drive('g1', FRONT, REAR);
   for (let i = 0; i < 60; i++) { clock.at += 1000; positions.follow('g1', REAR); } // a minute without a report
   assert.equal(positions.follow('g1', REAR).itemId, '42');
+});
+
+test('the controller is told which of its screens have not got its video up yet', () => {
+  const { positions, open, play } = setup();
+  open(FRONT); open(REAR); open(THIRD);
+  positions.drive('g1', FRONT, REAR);
+  positions.drive('g1', FRONT, THIRD);
+  assert.deepEqual(positions.controlling('g1', FRONT).map(s => s.loading), [false, false], 'nothing playing yet, nothing to wait for');
+  play(FRONT, 0, 'playing', '77');
+  assert.deepEqual(positions.controlling('g1', FRONT).map(s => s.loading), [true, true]);
+  play(REAR, 0, 'paused', '41'); // still on the video before
+  assert.equal(positions.controlling('g1', FRONT)[0].loading, true);
+  play(REAR, 0, 'paused', '77'); // on the video, but no picture yet
+  assert.equal(positions.controlling('g1', FRONT)[0].loading, true);
+  play(REAR, 0, 'paused', '77', 'g1', true); // up (it may still wait for a tap to start)
+  assert.deepEqual(positions.controlling('g1', FRONT).map(s => [s.id, s.loading]), [[REAR, false], [THIRD, true]]);
+  positions.record('g1', FRONT, { itemId: '77', timeMs: 5, state: 'stopped' }); // between videos: nothing to wait for
+  assert.deepEqual(positions.controlling('g1', FRONT).map(s => s.loading), [false, false]);
 });
