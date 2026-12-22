@@ -76,7 +76,7 @@ Once both screens are signed in as the same profile, the front screen can play o
 3. The rear screen shows a waiting page. Choose a title on the front and press Play, and the rear screen plays it too, at the same place.
 4. Pause, play, skipping and scrubbing on the front follow on the rear, and so does the next episode. The rear screen's own controls are off while it is linked.
 
-Tap the Link button again to let go. It can be used from either screen: on the rear screen it reads **Linked** and lets go of the front. A screen can only be controlled by one screen at a time, and only screens signed in as the same profile appear in the list. If the front screen is closed, the rear one is let go within a few seconds. A linked screen uses Canvas playback when it can, which needs HTTPS, so the two stay within a fraction of a second of each other. That matters when only one screen's sound is on: the picture on the other should still match the words.
+Tap the Link button again to unlink. It can be used from either screen: on the rear screen it reads **Linked** and unlinks from the front. A screen can only be controlled by one screen at a time, and only screens signed in as the same profile appear in the list. If the front screen is closed, the rear one is unlinked within a few seconds. A linked screen uses Canvas playback when it can, which needs HTTPS, so the two stay within a fraction of a second of each other. That matters when only one screen's sound is on: the picture on the other should still match the words.
 
 ### A phone or tablet as another screen
 

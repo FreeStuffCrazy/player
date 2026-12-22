@@ -723,7 +723,7 @@
       // seconds, and a slow start must not lose the screens it controls.
       if (!embedded && !musicPage && !isLive) startPresence(() => document.getElementById('titleDisplay')?.textContent?.trim() || 'a video');
       // The link watch below starts once the page is ready. Until then a plain ask keeps a link to a controller alive
-      // (a controlled screen is let go after a while without asking).
+      // (a controlled screen is unlinked after a while without asking).
       const linkKeepAlive = embedded ? null : setInterval(() => { fetch('/api/library/peer-link', { cache: 'no-store' }).catch(() => {}); }, 3000);
       // Lyrics of the track playing (music): the sets it has, the one shown, its lines, and the line lit now.
       const lyricState = { open: false, sets: [], index: 0, data: null, active: -1, els: [], loadedFor: null, userScrolledAt: 0 };
@@ -3150,7 +3150,7 @@
           if (!res.ok) { if (++syncMisses >= SYNC_LOST_AFTER) endSync('Lost contact with the other screen. Link is off', { tellServer: false }); return; }
           syncMisses = 0;
           const peer = await res.json();
-          if (!peer?.linked) { endSync('The other screen let go, so Link is off', { tellServer: false }); return; }
+          if (!peer?.linked) { endSync('The other screen unlinked, so Link is off', { tellServer: false }); return; }
           syncControlledBy = peer.by?.label || '';
           // Busy catching up with a move of its own: look again next time.
           if (player.state === 'buffering' || playerSeeking()) return;
@@ -3229,7 +3229,7 @@
         syncTick();
       }
 
-      // The button: let go of the screen that controls this one, or pick a screen to control.
+      // The button: unlink from the screen that controls this one, or pick a screen to control.
       const linkControl = controlButton(syncBtn, {
         refresh: () => links.poll(),
         onBlocked: () => {
@@ -3266,7 +3266,7 @@
         player.play();
       }
 
-      // Every couple of seconds, is another screen controlling this one (or has it let go)?
+      // Every couple of seconds, is another screen controlling this one (or has it unlinked)?
       // (Not in the music player held by the browse page, which is not a screen of its own.)
       clearInterval(linkKeepAlive);
       let ignoreLinksUntil = 0;
