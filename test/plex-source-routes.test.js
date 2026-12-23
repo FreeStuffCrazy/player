@@ -269,6 +269,10 @@ test('live TV: the DVR\'s mapped channels and its guide come from Plex', async (
   assert.deepEqual(guide['25-003'].programs.map(program => [program.title, program.start, program.end]), [['The Show: Pilot', 1_000_000, 4_600_000]], 'an airing outside the window is left out');
   assert.deepEqual(guide['25-038'].programs.map(program => [program.title, program.description, program.start]), [['A Film', '', 2_000_000], ['The Show: Pilot', 'It begins', 5_000_000]], 'in order of start');
   const grid = calls.findLast(call => call.url.pathname === '/tv.plex.providers.epg.cloud:25/grid').url.searchParams;
+  const asked = path => callsTo(path).length;
+  const paths = ['/livetv/dvrs', '/livetv/epg/channels', '/tv.plex.providers.epg.cloud:25/grid'], before = paths.map(asked);
+  assert.deepEqual((await request('/api/library/live/guide?ids=25-003&start=0&end=7000000', { cookie })).json.channels['25-003'], guide['25-003']);
+  assert.deepEqual(paths.map(asked), before, 'what is known is kept from one request to the next');
   assert.equal(grid.get('type'), '1,2,4');
   assert.equal(grid.get('beginsAt<'), '7000');
   assert.equal(grid.get('endsAt>'), '0');

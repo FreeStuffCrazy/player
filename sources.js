@@ -21,7 +21,7 @@
 //   sendThumbnail(req, res)
 //   watchState                     -- reportProgress, markWatched, markUnwatched
 //   playback                       -- start, proxy, stop, directCapable, mediaOrigin
-//                                     and, for Live TV, startLive(req, { channelId, state }) -> { upstream }: the response of the
+//                                     and, for Live TV, startLive(req, { channelId, state, signal }) -> { upstream }: the response of the
 //                                     server's own continuous MPEG-TS stream of the channel. It sets state.active (with the
 //                                     id of what the server opened) so that stop(active) lets the tuner go.
 //   accounts                       -- search(query), describe(key) for admin

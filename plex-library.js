@@ -25,7 +25,11 @@ const MUSIC_TYPES = new Set(['artist', 'album', 'track']);
 const THUMBNAIL_PATH = /^\/(?:library\/metadata\/\d+\/(?:thumb|art|banner)|playlists\/\d+\/composite)(?:\/\d+)?$/;
 const MUSIC_VIEWS = [{ id: 'artists', label: 'Artists' }, { id: 'albums', label: 'Albums' }, { id: 'tracks', label: 'Tracks' }, { id: 'genres', label: 'Genres' }];
 
-export function createPlexLibrary({ plexUrl, token, clientId, productName = 'FreeStuffCrazy Player' }) {
+// What is remembered of a server's Live TV for one token. A library client lasts for one request, so whoever makes them
+// keeps this and hands it to each (see plex-source.js).
+export const createLiveCache = () => ({ dvrs: null, lineups: new Map(), guides: new Map() });
+
+export function createPlexLibrary({ plexUrl, token, clientId, productName = 'FreeStuffCrazy Player', liveCache = createLiveCache() }) {
   // Without a client identifier, two different profiles' requests are
   // indistinguishable to Plex beyond the token itself. For ordinary reads
   // that's fine, but hub/shelf endpoints like /hubs/sections/{id} (see
@@ -604,14 +608,15 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   const LIVE_CHANNEL = /^(\d{1,6})-([0-9A-Za-z]{1,20})$/;
   const LIVE_CACHE_MS = 300000;
   const LIVE_SESSION_PATH = /^\/livetv\/sessions\/[A-Za-z0-9-]{1,80}$/;
-  let dvrCache = null;
-  const lineupCache = new Map();
-  const guideCache = new Map();
+  const GUIDE_CACHE_MS = 120000;
+  const { lineups: lineupCache, guides: guideCache } = liveCache;
   async function liveDvrs() {
-    if (dvrCache && Date.now() - dvrCache.at < LIVE_CACHE_MS) return dvrCache.dvrs;
-    const data = await plexApi('/livetv/dvrs').catch(() => null);
+    const known = liveCache.dvrs;
+    if (known && Date.now() - known.at < LIVE_CACHE_MS) return known.dvrs;
+    // A user who may not see the DVR is refused, which is an answer (none); any other failure is thrown, and not kept.
+    const data = await plexApi('/livetv/dvrs').catch(error => { if (error.status === 403 || error.status === 404) return null; throw error; });
     const dvrs = (data?.MediaContainer?.Dvr || []).map(dvr => ({ key: String(dvr.key), epg: String(dvr.epgIdentifier || ''), lineups: [...new Set([...(dvr.Lineup || []).map(known => String(known.id || '')), String(dvr.lineup || '')].filter(Boolean))], title: String(dvr.lineupTitle || '') }));
-    dvrCache = { at: Date.now(), dvrs };
+    liveCache.dvrs = { at: Date.now(), dvrs };
     return dvrs;
   }
   // The channels a DVR has mapped to its tuners, with the lineup's names for them. A DVR can have several devices, each with
@@ -623,6 +628,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       Promise.all(dvr.lineups.map(lineup => plexApi(`/livetv/epg/channels?${new URLSearchParams({ lineup })}`).catch(() => null))),
       plexApi(`/livetv/dvrs/${dvr.key}`),
     ]);
+    if (epgs.length && epgs.every(epg => !epg)) throw new Error('Plex channel lineup unavailable');
     const byKey = new Map(epgs.flatMap(epg => epg?.MediaContainer?.Channel || []).map(channel => [channel.key, channel]));
     const byNumber = new Map();
     for (const device of full?.MediaContainer?.Dvr?.[0]?.Device || []) {
@@ -636,14 +642,14 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       }
     }
     const channels = [...byNumber.values()].sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
-    lineupCache.set(dvr.key, { at: Date.now(), channels });
+    if (epgs.every(Boolean)) lineupCache.set(dvr.key, { at: Date.now(), channels });
     return channels;
   }
   // Tunes a channel: the server opens a tuner and answers with the live session, which the transcoder then plays.
   // `sessionIdentifier` is this viewer's own, sent here and on every later request about the session, so the server ties
   // them together. A tune is asked once per key and never repeated for the same one: a second tune can take a second
   // tuner. A channel that one device cannot tune may be tunable on another, so each of its keys is tried in turn.
-  async function liveTune(channelId, sessionIdentifier) {
+  async function liveTune(channelId, sessionIdentifier, signal) {
     const match = LIVE_CHANNEL.exec(String(channelId));
     const dvr = match && (await liveDvrs()).find(known => known.key === match[1]);
     const channel = dvr && (await liveLineup(dvr)).find(known => known.id === channelId);
@@ -653,6 +659,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
     const until = Date.now() + 35000;
     for (const key of channel.keys) {
       let data;
+      signal?.throwIfAborted(); // the viewer has left (a tune already asked for is let finish, so its session is known and can be ended)
       if (Date.now() >= until) { reason ||= 'Plex timeout'; break; }
       try {
         data = await plexApi(`/livetv/dvrs/${dvr.key}/channels/${key}/tune`, { method: 'POST', timeoutMs: Math.max(5000, until - Date.now()), headers: { 'X-Plex-Session-Identifier': sessionIdentifier } });
@@ -670,7 +677,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
     }
     throw Object.assign(new Error(reason || 'No tuner could tune this channel'), { status: 503, tuner: true });
   }
-  const liveAvailable = async () => (await liveDvrs()).length > 0;
+  const liveAvailable = async () => { try { return (await liveDvrs()).length > 0; } catch { return (liveCache.dvrs?.dvrs.length || 0) > 0; } };
   async function liveChannels() {
     const dvrs = await liveDvrs();
     if (!dvrs.length) return { enabled: false, channels: [] };
@@ -688,20 +695,23 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       const begin = Math.floor(startMs / 1000), end = Math.ceil(endMs / 1000);
       const cacheKey = `${dvr.key}:${Math.floor(begin / 300)}:${Math.ceil(end / 300)}`;
       let items = guideCache.get(cacheKey);
-      if (!items || Date.now() - items.at > 120000) {
+      if (!items || Date.now() - items.at > GUIDE_CACHE_MS) {
         // Movies and episodes airing in the window, on every channel; the guide is the same for all of a viewer's channels.
         const grid = await plexApi(`/${dvr.epg}/grid?${new URLSearchParams({ type: '1,2,4', 'beginsAt<': String(end), 'endsAt>': String(begin), 'X-Plex-Container-Size': '6000' })}`);
-        items = { at: Date.now(), list: grid?.MediaContainer?.Metadata || [] };
-        if (guideCache.size >= 20) guideCache.delete(guideCache.keys().next().value);
+        // Only what the guide shows is kept: Plex's own answer is many times larger.
+        const airings = [];
+        for (const item of grid?.MediaContainer?.Metadata || []) {
+          const title = String(item.grandparentTitle ? `${item.grandparentTitle}: ${item.title}` : item.title || '');
+          for (const media of item.Media || []) airings.push({ key: media.channelIdentifier, title, description: String(item.summary || ''), beginsAt: media.beginsAt, endsAt: media.endsAt });
+        }
+        items = { at: Date.now(), airings };
+        for (const [key, old] of guideCache) if (Date.now() - old.at > GUIDE_CACHE_MS) guideCache.delete(key);
+        if (guideCache.size >= 4) guideCache.delete(guideCache.keys().next().value);
         guideCache.set(cacheKey, items);
       }
-      for (const item of items.list) {
-        const title = String(item.grandparentTitle ? `${item.grandparentTitle}: ${item.title}` : item.title || '');
-        for (const media of item.Media || []) {
-          const id = wanted.get(media.channelIdentifier);
-          if (!id || !(media.beginsAt < end && media.endsAt > begin)) continue;
-          guide[id].push({ title, description: String(item.summary || ''), start: media.beginsAt * 1000, end: media.endsAt * 1000 });
-        }
+      for (const { key, title, description, beginsAt, endsAt } of items.airings) {
+        const id = wanted.get(key);
+        if (id && beginsAt < end && endsAt > begin) guide[id].push({ title, description, start: beginsAt * 1000, end: endsAt * 1000 });
       }
     }
     for (const programs of Object.values(guide)) programs.sort((a, b) => a.start - b.start);

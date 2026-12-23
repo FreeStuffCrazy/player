@@ -714,6 +714,7 @@
       let storage;
       try { storage = localStorage; } catch {}
       const isLive = urlParams.get('live') === '1';
+      let lastLiveError = null; // why the live channel last failed, until it plays again
       let everPlayedLive = false; // whether this live channel has played yet (a drop after that is reconnected; a refusal to tune is not retried)
       // Sync has nothing to do for live TV or music (music turns it off again when a track loads).
       document.getElementById('syncBtn').hidden = isLive || musicPage;
@@ -1404,7 +1405,7 @@
           if (state === 'playing') clearStoppedBanner();
           mediaControls?.update(state, { position: player?.clock?.currentTime, duration: player?.duration });
           setPinned(state !== 'playing');
-          if (isLive) { if (state === 'playing') everPlayedLive = true; updateLiveLabel(state); }
+          if (isLive) { if (state === 'playing') { everPlayedLive = true; lastLiveError = null; } updateLiveLabel(state); }
           queueMicrotask(() => reportPlaybackState(state === 'playing' ? 'playing' : state === 'ended' ? 'stopped' : 'paused'));
           // Where this screen is is told as soon as it plays, pauses or runs short of video (and so after every seek), not
           // at the next 10-second report: a screen linked to this one follows from it, and one that is waiting for more
@@ -2743,7 +2744,8 @@
           const detail = await response.json().catch(() => null);
           if (detail?.code === 'QUOTA_EXCEEDED') handleQuotaExceeded(detail.resetAt);
           if (detail?.code === 'ACCOUNT_STREAM_LIMIT') handleStreamLimit();
-          throw new Error(detail?.error || `Failed to fetch live stream: ${response.status}`);
+          // (With the server's code, such as TUNER_UNAVAILABLE, which scheduleLiveReconnect goes by.)
+          throw Object.assign(new Error(detail?.error || `Failed to fetch live stream: ${response.status}`), { status: response.status, code: detail?.code });
         }
         playbackRegistered = true;
         const contentType = response.headers.get('content-type') || '';
@@ -2765,7 +2767,6 @@
       let reconnecting = false;
       let reconnectAttempt = 0;
       // A channel the server could not tune (no free tuner, or the channel is off the air) is said so; it is not a lost signal.
-      let lastLiveError = null;
       function scheduleLiveReconnect(error) {
         if (quotaExceededHandled || streamLimitHandled || reconnecting) return;
         if (error) lastLiveError = error;
@@ -2989,7 +2990,7 @@
             showBanner(showingStillImage ? 'Stream unavailable' : 'Live');
           } catch (err) {
             log(`jump to live failed: ${err.message}`);
-            scheduleLiveReconnect();
+            scheduleLiveReconnect(err);
           } finally {
             jumpingToLive = false;
           }
@@ -3009,7 +3010,8 @@
           showBanner('Sound restarted');
         } catch (err) {
           log(`restart sound failed: ${err.message}`);
-          showBanner('Could not restart sound. Leave and reopen the player to retry.');
+          if (isLive) scheduleLiveReconnect(err); // the old stream is already gone
+          else showBanner('Could not restart sound. Leave and reopen the player to retry.');
         } finally {
           restartSoundBtn.disabled = false;
         }

@@ -134,6 +134,7 @@ async function loadVisibleGuides() {
   }finally{activeWorkers=0;loadVisibleGuides();}
 }
 function render(force = true) {
+  if (!initialized) return; // nothing to show until the channels have loaded
   const query=$('input').value.trim().toLowerCase();
   const key=JSON.stringify([query]);
   if(key!==filterKey){filterKey=key;filteredChannels=channels.filter(ch=>!query || `${ch.number} ${ch.name}`.toLowerCase().includes(query));}
@@ -187,7 +188,7 @@ async function onOpen() {
   loading=true; $('.liveStatus').textContent='Loading channels…'; $('.retry').hidden=true;
   try {
     const [all,me] = await Promise.all([fetchJson('/api/library/live/channels'),fetchJson('/api/auth/me').catch(() => null)]);
-    channels=all.channels || [];scope=me?.playbackScope || null;
+    channels=all.channels || [];filterKey=null;scope=me?.playbackScope || null;
     initialized=true; renderRecents();render();
   } catch { $('.liveStatus').textContent='Could not load Live TV. Try again.'; $('.retry').hidden=false; }
   finally {loading=false;}

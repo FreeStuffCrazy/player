@@ -3,8 +3,12 @@
 
 const START_SEGMENTS = 2;
 const MAX_FAILURES = 5;
-// A playlist that stops growing for this long has ended, whatever it says.
+// A channel that has sent nothing for this long has ended, whatever its playlist says.
 const STALL_MS = 30000;
+// How long the server may take to answer a request, and to send the next piece of an answer.
+const REQUEST_MS = 15000;
+// MPEG-TS comes in packets of this many bytes.
+const PACKET = 188;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // A media playlist's segments, with their sequence numbers. (A master playlist names the playlist to follow instead.)
@@ -27,75 +31,110 @@ export function parsePlaylist(text, base) {
 
 // A ReadableStream of the channel's MPEG-TS. `isAllowed(url)` says which addresses may be fetched (the playlist's own
 // server, and only its own paths), and `headers` carry the credential (never put in an address).
-export function followLiveHls({ playlistUrl, fetchImpl = fetch, headers = {}, isAllowed = () => true, pollMs = 1000, stallMs = STALL_MS, startupMs = 0, onEnd = () => {}, signal } = {}) {
+export function followLiveHls({ playlistUrl, fetchImpl = fetch, headers = {}, isAllowed = () => true, pollMs = 1000, stallMs = STALL_MS, requestMs = REQUEST_MS, startupMs = 0, onEnd = () => {}, signal } = {}) {
   let mediaUrl = playlistUrl;
   let lastSeq = -1;
   let queue = [];
-  let reader = null;
-  let failures = 0;
+  let segment = null; // the one being read: { reader, letGo, bytes }
+  let playlistFailures = 0;
+  let segmentFailures = 0; // in a row; a playlist that loads says nothing about its segments
   let lastPoll = 0;
   let ended = false;
   let cancelled = false;
-  let lastNew = Date.now();
+  let delivered = false;
+  let reported = false;
   const startedAt = Date.now();
-  let served = false;
-  let ended_ = false;
-  const finish = () => { if (!ended_) { ended_ = true; try { onEnd(); } catch { /* the end is only reported */ } } };
+  const finish = () => { if (!reported) { reported = true; try { onEnd(); } catch { /* the end is only reported */ } } };
   const abort = new AbortController();
-  signal?.addEventListener('abort', () => { cancelled = true; abort.abort(); });
-  const get = async url => {
+  if (signal?.aborted) abort.abort(); else signal?.addEventListener('abort', () => abort.abort(), { once: true });
+  // Until the first data has been sent, a transcoder that is still starting is given longer.
+  const starting = () => !delivered && Date.now() - startedAt < startupMs;
+  const patience = () => (delivered ? requestMs : Math.max(requestMs, startupMs - (Date.now() - startedAt)));
+
+  // `work`, or an error if it takes too long (or the stream is stopped), when what it was waiting on is let go as well.
+  async function timed(work, letGo) {
+    let timer, onAbort;
+    try {
+      return await Promise.race([work, new Promise((_, reject) => {
+        const give = message => { reject(new Error(message)); letGo(); };
+        timer = setTimeout(give, patience(), 'Live stream request timed out');
+        onAbort = () => give('Live stream stopped');
+        if (abort.signal.aborted) onAbort(); else abort.signal.addEventListener('abort', onAbort, { once: true });
+      })]);
+    } finally { clearTimeout(timer); abort.signal.removeEventListener('abort', onAbort); }
+  }
+  async function get(url) {
     if (!isAllowed(url)) throw Object.assign(new Error('Unexpected live stream address'), { fatal: true });
-    const res = await fetchImpl(url, { headers, redirect: 'error', signal: abort.signal });
-    if (!res.ok) { await res.body?.cancel(); throw new Error(`Live stream ${res.status}`); }
-    return res;
-  };
+    const request = new AbortController();
+    const letGo = () => request.abort();
+    const res = await timed(fetchImpl(url, { headers, redirect: 'error', signal: request.signal }), letGo);
+    if (!res.ok) { res.body?.cancel().catch(() => {}); throw new Error(`Live stream ${res.status}`); }
+    return { res, letGo };
+  }
 
   async function refresh() {
     const wait = lastPoll + pollMs - Date.now();
     if (wait > 0) await sleep(wait);
     lastPoll = Date.now();
-    const text = await (await get(mediaUrl)).text();
-    const parsed = parsePlaylist(text, mediaUrl);
+    const { res, letGo } = await get(mediaUrl);
+    const parsed = parsePlaylist(await timed(res.text(), letGo), mediaUrl);
     if (parsed.variant) { mediaUrl = parsed.variant; return refresh(); }
     if (parsed.targetMs) pollMs = Math.max(500, Math.min(parsed.targetMs / 2, 3000));
-    const fresh = parsed.segments.filter(segment => segment.seq > lastSeq);
+    const fresh = parsed.segments.filter(entry => entry.seq > lastSeq);
     // First time (or the server started its numbering over): begin near the live edge, not at the buffer's start.
     const take = lastSeq < 0 || (parsed.segments.length && parsed.segments[parsed.segments.length - 1].seq < lastSeq) ? parsed.segments.slice(-START_SEGMENTS) : fresh;
-    if (take.length) { lastSeq = take[take.length - 1].seq; lastNew = Date.now(); served = true; }
-    else if (Date.now() - lastNew > stallMs) throw Object.assign(new Error('Live stream stalled'), { fatal: true });
+    if (take.length) lastSeq = take[take.length - 1].seq;
     queue.push(...take);
     ended = parsed.ended;
   }
 
   return new ReadableStream({
     async pull(controller) {
+      // Measured from when data is wanted, not from the last sent: a viewer whose buffer is full asks for none.
+      const wantedAt = Date.now();
+      const send = data => { delivered = true; controller.enqueue(data); };
       try {
-        while (!cancelled) {
-          if (reader) {
-            const { value, done } = await reader.read();
-            if (done) { reader = null; continue; }
-            controller.enqueue(value);
-            return;
+        while (!abort.signal.aborted) {
+          if (Date.now() - wantedAt > (delivered ? stallMs : Math.max(stallMs, startupMs))) throw new Error('Live stream stalled');
+          if (segment) {
+            const { reader, letGo, bytes } = segment;
+            try {
+              const { value, done } = await timed(reader.read(), letGo);
+              if (done) { segment = null; segmentFailures = 0; continue; }
+              segment.bytes += value.byteLength;
+              if (value.byteLength) { send(value); return; }
+            } catch (error) {
+              if (abort.signal.aborted) break;
+              // The rest of the segment is lost, and the next one is gone on to. A packet cut short is filled up, so
+              // that what follows still starts on a packet.
+              segment = null;
+              reader.cancel().catch(() => {});
+              if (++segmentFailures >= MAX_FAILURES) throw error;
+              if (bytes % PACKET) { send(new Uint8Array(PACKET - bytes % PACKET).fill(0xff)); return; }
+            }
+            continue;
           }
           if (queue.length) {
             const next = queue.shift();
-            try { reader = (await get(next.url)).body.getReader(); failures = 0; }
-            catch (error) { if (cancelled) return; if (error.fatal || ++failures >= MAX_FAILURES) throw error; }
+            try { const { res, letGo } = await get(next.url); segment = { reader: res.body.getReader(), letGo, bytes: 0 }; }
+            catch (error) { if (abort.signal.aborted) break; if (error.fatal || (++segmentFailures >= MAX_FAILURES && !starting())) throw error; }
             continue;
           }
           if (ended) { finish(); controller.close(); return; }
-          try { await refresh(); failures = 0; }
+          try { await refresh(); playlistFailures = 0; }
           catch (error) {
-            if (cancelled) return;
+            if (abort.signal.aborted) break;
             // A live session's first segment can take a while to appear: until it has, a playlist that is not there yet is waited for.
-            const starting = !served && !error.fatal && Date.now() - startedAt < startupMs;
-            if (!starting && (error.fatal || ++failures >= MAX_FAILURES)) throw error;
+            if (error.fatal || (++playlistFailures >= MAX_FAILURES && !starting())) throw error;
             await sleep(pollMs);
           }
         }
-      } catch (error) { finish(); if (!cancelled) controller.error(error); }
+        // Stopped by `signal`: whoever is waiting for data is told. (Cancelled, there is no one.)
+        finish();
+        if (!cancelled) controller.error(new Error('Live stream stopped'));
+      } catch (error) { abort.abort(); finish(); if (!cancelled) controller.error(error); }
     },
-    async cancel() { cancelled = true; abort.abort(); finish(); await reader?.cancel().catch(() => {}); },
+    async cancel() { cancelled = true; abort.abort(); finish(); await segment?.reader.cancel().catch(() => {}); },
   });
 }
 

@@ -935,14 +935,16 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         const key = accountKeyOf(credential);
         const known = liveAvailability.get(key);
         if (known && Date.now() - known.at < 300000) return known.enabled;
-        const info = await api('/LiveTv/Info', { credential }).catch(() => null);
+        // A failure is not an answer: it is not kept, and what was known before stands.
+        let info;
+        try { info = await liveInfo(credential); } catch { return known?.enabled === true; }
         if (liveAvailability.size >= 500) liveAvailability.delete(liveAvailability.keys().next().value);
         liveAvailability.set(key, { enabled: info?.IsEnabled === true, at: Date.now() });
         return info?.IsEnabled === true;
       },
       // Live TV from the server's own tuners and guide: whether it is set up, and its channels.
       async liveChannels() {
-        const info = await api('/LiveTv/Info', { credential }).catch(() => null);
+        const info = await liveInfo(credential);
         if (!info?.IsEnabled) return { enabled: false, channels: [] };
         const data = await api(`/LiveTv/Channels?${userQuery(credential, { AddCurrentProgram: 'true', EnableUserData: 'false', Limit: '1000' })}`, { credential });
         return {
@@ -1179,9 +1181,16 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     res.send(rewritePlaylist(await readBodyText(upstream, PLAYLIST_LIMIT), master, playSessionId, server));
   }
 
+  // Whether the server has Live TV. A user who may not use it is refused, which is an answer (none); any other failure is thrown.
+  async function liveInfo(credential) {
+    try { return await api('/LiveTv/Info', { credential }); }
+    catch (error) { if (error.status === 403 || error.status === 404) return { IsEnabled: false }; throw error; }
+  }
+
   // A channel's live stream: the server's own transcode of what its tuner is receiving, as one continuous MPEG-TS
   // (which the player's live mode reads), kept open until the viewer leaves. Returns the server's response.
-  async function startLive(req, { channelId, state }) {
+  async function startLive(req, { channelId, state, signal }) {
+    signal?.throwIfAborted();
     const credential = credentialFor(req);
     const server = serverOf(credential);
     const capKbps = server.maxBitrateKbps;
@@ -1197,6 +1206,10 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     const info = await api(`/Items/${channelId}/PlaybackInfo?${params}`, {
       credential, method: 'POST', timeoutMs: 30000,
       body: { DeviceProfile: deviceProfile(quality, tier, videoBitrate + AUDIO_BITRATE, 'http') },
+    }).catch(error => {
+      // This is what opens the tuner: a server error, or no answer in time, is a channel that could not be tuned.
+      if (error?.status >= 500 || error?.name === 'TimeoutError') error.tuner = true;
+      throw error;
     });
     const source = info?.MediaSources?.[0];
     const playSessionId = info?.PlaySessionId;
@@ -1209,6 +1222,8 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     }
     // Remembered before the stream is asked for, so that leaving at any point lets the tuner go.
     state.active = { source: id, sessionId: playSessionId, itemId: channelId, accessToken: credential.accessToken, deviceId: credential.deviceId, serverUrl: credential.serverUrl, kind: 'live', liveStreamId };
+    // (The request above is let finish even if the viewer has left: only its answer names the live stream to close.)
+    signal?.throwIfAborted();
     const serverPath = new URL(server.url).pathname.replace(/^\/+|\/+$/g, '');
     let path = source.TranscodingUrl.replace(/^\/+/, '');
     if (serverPath && path.startsWith(`${serverPath}/`)) path = path.slice(serverPath.length + 1);
@@ -1230,7 +1245,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     try {
       const upstream = await server.fetch(url, {
         headers: { Authorization: authorization({ deviceId: credential.deviceId, token: credential.accessToken }) },
-        redirect: 'error', signal: controller.signal,
+        redirect: 'error', signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
       });
       if (!upstream.ok || !upstream.body) {
         await upstream.body?.cancel();
@@ -1243,7 +1258,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       return { upstream };
     } catch (error) {
       // Not answering in time is the same: the server is waiting on a tuner.
-      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') error.tuner = true;
+      if (!signal?.aborted && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) error.tuner = true;
       throw error;
     } finally { clearTimeout(timer); }
   }

@@ -121,8 +121,8 @@ setInterval(() => playbackSessions.prune().catch(() => console.error('Playback c
 async function stopState(state) {
   await playbackSessions.stopState(state);
 }
-async function stopOwner(req) {
-  await playbackSessions.stopOwner(viewerFor(req));
+async function stopOwner(req, options) {
+  await playbackSessions.stopOwner(viewerFor(req), options);
 }
 
 // Quota and stream limits group usage by an account key that the source
@@ -406,7 +406,7 @@ async function beginWatchTime(req,res) {
   if (start?.replaced) {
     for (const response of liveResponses.get(viewer) || []) response.destroy();
     liveResponses.delete(viewer);
-    if (res) await stopOwner(req);
+    if (res) await stopOwner(req, { waitMs: LIVE_WAIT_MS }); // (the stream it replaces may be closing by itself just now)
   }
   // Settling the previous player may have just consumed the last seconds.
   if(await exceededQuota(accountKey)) {
@@ -431,11 +431,13 @@ function markPlaybackActive(){
 }
 // When each playback last said it was alive (its page reports every few seconds). A live stream with no one reporting is let go.
 const playbackBeats = new Map();
-const noteBeat = playbackId => { if (playbackBeats.size >= 1000) playbackBeats.delete(playbackBeats.keys().next().value); playbackBeats.delete(playbackId); playbackBeats.set(playbackId, Date.now()); };
+const noteBeat = (playbackId, state = 'playing') => { if (playbackBeats.size >= 1000) playbackBeats.delete(playbackBeats.keys().next().value); playbackBeats.delete(playbackId); playbackBeats.set(playbackId, { at: Date.now(), state }); };
 const LIVE_LEASE_MS = 120000;
+// How long a live start or release waits for the same viewer's operation in progress (a tune is given up on after about 35 seconds).
+const LIVE_WAIT_MS = 60000;
 app.post('/api/playback/usage',async(req,res)=>{
   const {playbackId,state}=req.body || {};
-  if(typeof playbackId==='string' && state!=='stopped')noteBeat(playbackId);
+  if(typeof playbackId==='string' && state!=='stopped')noteBeat(playbackId,state);
   if(typeof playbackId!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(playbackId) || !['playing','paused','stopped'].includes(state))return res.status(400).json({error:'Valid playback ID and state required'});
   if(state==='playing')markPlaybackActive();
   // A page that is being left says so, and its stream is stopped now: the media server goes on showing it as playing
@@ -736,34 +738,43 @@ library.get('/live/stream', async (req, res) => {
   const channelId = String(req.query.channelId || '');
   if (!(source.isValidChannelId || source.isValidId)(channelId) || typeof source.playback.startLive !== 'function') return res.status(400).json({ error: 'Valid channel required' });
   const playbackId = String(req.query.playbackId || '');
+  // Heard from the start: tuning can take most of a minute, and a viewer who leaves meanwhile must not leave a tuner held.
+  const leaving = new AbortController();
+  let gone = false, onGone = () => leaving.abort();
+  res.once('close', () => { gone = true; onGone(); });
   try {
     await beginWatchTime(req, res);
     let upstream, mine;
+    // The viewer's last stream may still be closing (Go live drops it and asks again at once), so that is waited for.
     await playbackSessions.run(viewerFor(req), async state => {
       await stopState(state);
-      try { ({ upstream } = await source.playback.startLive(req, { channelId, state })); }
-      catch (error) { await stopState(state); throw error; }
+      try {
+        ({ upstream } = await source.playback.startLive(req, { channelId, state, signal: leaving.signal }));
+        if (gone) { upstream.body?.cancel().catch(() => {}); throw new Error('The viewer left'); }
+      } catch (error) { await stopState(state); throw error; }
       state.playbackId = playbackId;
+      // (Left paused, it is cleaned up as idle like any other stream, so it does not keep a tuner for good.)
+      state.inUse = () => !res.destroyed && playbackBeats.get(playbackId)?.state !== 'paused';
       mine = state.active;
-    });
-    res.status(200);
-    res.set({ 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+    }, { waitMs: LIVE_WAIT_MS, signal: leaving.signal });
     // The viewer going away ends this stream (not whichever the same viewer started since, such as on a reconnect).
-    // If another start or stop is in progress for the viewer just then, this tries again, so the tuner is not left held.
-    const release = async (triesLeft = 6) => {
-      try { await playbackSessions.run(viewerFor(req), async state => { if (state.active === mine) await stopState(state); }, { create: false }); }
-      catch { if (triesLeft > 0) setTimeout(() => release(triesLeft - 1), 1000).unref(); }
-    };
+    // Another start or stop in progress for the viewer just then is waited for, so the tuner is not left held.
+    const release = () => playbackSessions.run(viewerFor(req), async state => { if (state.active === mine) await stopState(state); }, { create: false, waitMs: LIVE_WAIT_MS })
+      .catch(error => console.error('Live stream could not be released:', String(error?.message || error).slice(0, 160)));
     // A page that vanishes without its connection closing stops reporting: with no report for two minutes the stream is
     // ended, which lets the tuner go (see live-lease.js).
     let stopWatching = () => {};
+    onGone = () => { stopWatching(); release(); };
+    if (gone) { upstream.body?.cancel().catch(() => {}); return onGone(); }
     if (playbackId) {
       noteBeat(playbackId);
-      stopWatching = watchLease({ lastBeat: () => playbackBeats.get(playbackId), leaseMs: LIVE_LEASE_MS, onExpired: () => { console.error('Live stream ended: its page stopped reporting'); res.destroy(); } });
+      stopWatching = watchLease({ lastBeat: () => playbackBeats.get(playbackId)?.at, leaseMs: LIVE_LEASE_MS, onExpired: () => { console.error('Live stream ended: its page stopped reporting'); res.destroy(); } });
     }
-    res.once('close', () => { stopWatching(); release(); });
+    res.status(200);
+    res.set({ 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
     pipeUpstream(upstream, res);
   } catch (err) {
+    if (gone) return; // no one is left to tell
     if (res.headersSent) return res.destroy();
     // (A code that is a string is one of ours: quota or stream limit. A timeout or an abort has a number.)
     const ours = typeof err.code === 'string';

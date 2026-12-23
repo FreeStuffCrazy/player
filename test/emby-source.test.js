@@ -18,6 +18,7 @@ const calls = [];
 let coldDriveTimeouts = 0;
 
 // A tiny Emby: just enough of the API the source uses, recording what it was asked.
+let liveFails = false;
 async function fakeEmby(input, init = {}) {
   const url = new URL(String(input));
   const headers = init.headers || {};
@@ -94,6 +95,7 @@ async function fakeEmby(input, init = {}) {
   }
   if (url.pathname === '/videos/909/hls1/main/0.ts') return new Response('SEGMENT', { headers: { 'Content-Type': 'video/mp2t' } });
   if (['/Sessions/Playing', '/Sessions/Playing/Progress', '/Sessions/Playing/Stopped', '/Sessions/Logout', '/Videos/ActiveEncodings', `/Users/${USER_ID}/PlayedItems/909`].includes(url.pathname)) return new Response(null, { status: 204 });
+  if (['/LiveTv/Info', '/Items/77/PlaybackInfo'].includes(url.pathname) && liveFails) return json({}, 500);
   if (url.pathname === '/LiveTv/Info') return json({ IsEnabled: true });
   if (url.pathname === '/LiveTv/Channels') return json({ Items: [{ Id: 77, Name: 'KGO', Number: '7', ImageTags: { Primary: 'x' }, CurrentProgram: { Name: 'News', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' } }] });
   if (url.pathname === '/LiveTv/Programs') return json({ Items: [{ ChannelId: 77, Name: 'News', EpisodeTitle: 'Tonight', Overview: 'The day', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }, { ChannelId: 78, Name: 'Other', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }] });
@@ -141,7 +143,7 @@ app.get('/live/stream', async (req, res) => {
     const { upstream } = await source.playback.startLive(req, { channelId: req.query.channelId, state: liveState });
     res.set('Content-Type', 'video/mp2t');
     pipeUpstream(upstream, res);
-  } catch (error) { res.status(502).json({ error: error.message }); }
+  } catch (error) { res.status(502).json({ error: error.message, tuner: error.tuner }); }
 });
 app.post('/live/stop', async (_req, res) => { await source.playback.stop(liveState.active); res.json({ ok: true }); });
 app.get('/thumb', (req, res) => source.sendThumbnail(req, res));
@@ -249,6 +251,14 @@ test('live TV: channels and guide come from the server, a channel streams as MPE
   assert.equal((await send('/live/stop', { method: 'POST' })).status, 200);
   assert.equal(calls.findLast(call => call.path === '/LiveStreams/Close').params.get('LiveStreamId'), 'live-stream_1');
   assert.equal((await send('/live/stream?channelId=nope')).status, 502);
+});
+
+test('live TV: a server error is a failure to tune, not a server without Live TV', async () => {
+  liveFails = true;
+  try {
+    assert.equal((await send('/live/channels')).status, 502);
+    assert.equal((await (await send('/live/stream?channelId=77')).json()).tuner, true);
+  } finally { liveFails = false; }
 });
 
 test('a stream asks for no subtitles, never exposes the token, and goes through the proxy', async () => {

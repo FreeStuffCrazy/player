@@ -180,6 +180,32 @@ test('playback capacity, idle cleanup and concurrent starts are bounded', async 
   await sessions.run('two', state => { state.active = { sessionId: 'b' }; });
 });
 
+test('an operation that can wait does so until the one in progress is done, for a limited time or until it is called off', async () => {
+  const stopped = [];
+  const sessions = createPlaybackSessions({ stop: async active => stopped.push(active) });
+  let finish;
+  const first = sessions.run('one', async state => { state.active = 'a'; await new Promise(resolve => { finish = resolve; }); });
+  await assert.rejects(sessions.run('one', () => assert.fail(), { waitMs: 5 }), /progress/);
+  const leaving = new AbortController();
+  const calledOff = sessions.run('one', () => assert.fail(), { waitMs: 5000, signal: leaving.signal });
+  leaving.abort();
+  await assert.rejects(calledOff, { name: 'AbortError' });
+  let running = 0;
+  const waiting = [1, 2].map(() => sessions.run('one', async () => { assert.equal(++running, 1, 'one at a time'); await null; running -= 1; }, { waitMs: 5000 }));
+  finish(); await first; await Promise.all(waiting);
+  assert.deepEqual(stopped, []);
+});
+
+test('a stream that says it is in use is not cleaned up as idle', async () => {
+  let time = 0, watching = true; const stopped = [];
+  const sessions = createPlaybackSessions({ idleMs: 100, now: () => time, stop: async active => stopped.push(active) });
+  await sessions.run('one', state => { state.active = 'live'; state.inUse = () => watching; });
+  time = 1000; await sessions.prune();
+  assert.deepEqual(stopped, []);
+  watching = false; time = 1101; await sessions.prune();
+  assert.deepEqual(stopped, ['live']);
+});
+
 test('upstream error diagnostics cannot expose tokens to clients', () => {
   assert.equal(safeError(new Error('https://plex.example?X-Plex-Token=secret')), 'Request failed; please try again');
   assert.equal(safeError(new Error('Incorrect PIN')), 'Incorrect PIN');

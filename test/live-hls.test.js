@@ -81,3 +81,45 @@ test('a playlist that is not there yet is waited for while the stream is startin
   asked = 0;
   await assert.rejects(readAll(followLiveHls({ playlistUrl: BASE, fetchImpl, pollMs: 1, startupMs: 0 }), 10), /Live stream 404/, 'with no start-up allowance they end it');
 });
+
+// A channel whose playlist grows by one segment each time it is asked for.
+const growing = segment => { let polls = 0; return async (url, options) => (url.endsWith('index.m3u8') ? new Response(playlist(++polls, 2)) : segment(url, options)); };
+
+test('segments that keep failing end the stream, though the playlist keeps growing', async () => {
+  const fetchImpl = growing(async () => new Response('', { status: 500 }));
+  await assert.rejects(primeLiveStream(followLiveHls({ playlistUrl: BASE, fetchImpl, pollMs: 1 })), /Live stream 500/);
+});
+
+test('a playlist or segment that never answers is given up on', async () => {
+  const never = () => new Promise(() => {});
+  await assert.rejects(primeLiveStream(followLiveHls({ playlistUrl: BASE, fetchImpl: never, pollMs: 1, requestMs: 5 })), /timed out/);
+  await assert.rejects(primeLiveStream(followLiveHls({ playlistUrl: BASE, fetchImpl: growing(never), pollMs: 1, requestMs: 5 })), /timed out/);
+});
+
+test('a playlist that stops growing ends the stream', async () => {
+  const fetchImpl = async url => new Response(url.endsWith('index.m3u8') ? playlist(1, 1) : bytes('x'));
+  await assert.rejects(readAll(followLiveHls({ playlistUrl: BASE, fetchImpl, pollMs: 1, stallMs: 20 }), 5), /stalled/);
+});
+
+test('a segment that breaks off is skipped, and what follows still starts on a packet', async () => {
+  const fetchImpl = async url => {
+    if (url.endsWith('index.m3u8')) return new Response(playlist(1, 2, '#EXT-X-ENDLIST'));
+    if (url.endsWith('seg2.ts')) return new Response(new Uint8Array(188).fill(2));
+    let sent = false;
+    return new Response(new ReadableStream({ pull(controller) { if (sent) controller.error(new Error('reset')); else { sent = true; controller.enqueue(new Uint8Array(200).fill(1)); } } }));
+  };
+  const reader = followLiveHls({ playlistUrl: BASE, fetchImpl, pollMs: 1 }).getReader();
+  const data = [];
+  for (;;) { const { value, done } = await reader.read(); if (done) break; data.push(...value); }
+  assert.equal(data.length, 188 * 3);
+  assert.equal(data[188 * 2], 2);
+});
+
+test('its signal stops a stream that is still being waited for', async () => {
+  const leaving = new AbortController();
+  let ended = 0;
+  const waiting = primeLiveStream(followLiveHls({ playlistUrl: BASE, fetchImpl: () => new Promise(() => {}), signal: leaving.signal, onEnd: () => { ended += 1; } }));
+  setTimeout(() => leaving.abort(), 5);
+  await assert.rejects(waiting, /stopped/);
+  assert.equal(ended, 1);
+});

@@ -149,6 +149,10 @@ globalThis.fetch = async (value, options = {}) => {
   if (p === `/videos/${DASHED}/main.m3u8` && coldDriveTimeouts > 0) { coldDriveTimeouts -= 1; throw new DOMException('The operation timed out.', 'TimeoutError'); }
   if (p === `/videos/${DASHED}/main.m3u8`) return new Response(`#EXTM3U\n#EXTINF:3.0,\nhls1/main/0.ts?PlaySessionId=${PLAY}&runtimeTicks=0\n#EXT-X-ENDLIST\n`, { headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
   if (p === `/videos/${DASHED}/hls1/main/0.ts`) return new Response(new Uint8Array(188), { headers: { 'Content-Type': 'video/mp2t' } });
+  if (p === '/LiveTv/Info' && jellyfin.liveInfoFails) return new Response('', { status: 500 });
+  if (p === '/LiveStreams/Close' && jellyfin.closing) await jellyfin.closing;
+  if (p === `/Items/${LIVE_CHANNEL}/PlaybackInfo` && jellyfin.tuning) await jellyfin.tuning();
+  if (p === `/Items/${LIVE_CHANNEL}/PlaybackInfo` && jellyfin.tuneFails) return new Response('', { status: 500 });
   if (p === '/LiveTv/Info') return json({ IsEnabled: jellyfin.liveTv !== false });
   if (p === '/LiveTv/Channels') return json({ Items: [{ Id: LIVE_CHANNEL, Name: 'KGO', Number: '7', ImageTags: { Primary: 'x' }, CurrentProgram: { Name: 'News', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' } }] });
   if (p === '/LiveTv/Programs') return json({ Items: [{ ChannelId: LIVE_CHANNEL, Name: 'News', EpisodeTitle: 'Tonight', Overview: 'The day', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }, { ChannelId: 'f'.repeat(32), Name: 'Other', StartDate: '2026-12-22T05:00:00Z', EndDate: '2026-12-22T06:00:00Z' }] });
@@ -164,7 +168,7 @@ globalThis.fetch = async (value, options = {}) => {
 const { app } = await import('../server.js');
 after(() => { globalThis.fetch = originalFetch; rmSync(temporary, { recursive: true, force: true }); });
 
-function request(url, { method = 'GET', body, cookie = '' } = {}) {
+function request(url, { method = 'GET', body, cookie = '', onResponse } = {}) {
   return new Promise((resolve, reject) => {
     const socket = new Socket();
     socket.encrypted = true;
@@ -173,6 +177,7 @@ function request(url, { method = 'GET', body, cookie = '' } = {}) {
     const payload = body === undefined ? null : JSON.stringify(body);
     req.headers = { host: 'dash.example', origin: 'https://dash.example', cookie, ...(payload ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } : {}) };
     const res = new ServerResponse(req);
+    onResponse?.(res);
     const chunks = [];
     res.write = function (chunk) { if (chunk) chunks.push(Buffer.from(chunk)); return true; };
     res.end = function (chunk) {
@@ -401,6 +406,58 @@ test('live TV: a stream the server cannot start is a channel that could not be t
     assert.equal(refused.status, 503);
     assert.equal(refused.json.code, 'TUNER_UNAVAILABLE');
   } finally { jellyfin.streamFails = false; }
+});
+
+test('live TV: a tuner that cannot be opened is a channel that could not be tuned', async () => {
+  const cookie = await session();
+  jellyfin.tuneFails = true;
+  try {
+    const refused = await request(`/api/library/live/stream?channelId=${LIVE_CHANNEL}&playbackId=live-busy`, { cookie });
+    assert.equal(refused.status, 503);
+    assert.equal(refused.json.code, 'TUNER_UNAVAILABLE');
+  } finally { jellyfin.tuneFails = false; }
+});
+
+const until = async check => { for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5)); assert.ok(check()); };
+
+test('live TV: a viewer who leaves while the channel is being tuned leaves no tuner held', async () => {
+  const cookie = await session();
+  const closes = callsTo('/LiveStreams/Close', 'POST').length, streams = callsTo(`/videos/${DASHED}/stream.ts`).length;
+  let tuned, asked = false, response;
+  jellyfin.tuning = () => { asked = true; return new Promise(resolve => { tuned = resolve; }); };
+  try {
+    request(`/api/library/live/stream?channelId=${LIVE_CHANNEL}&playbackId=live-left`, { cookie, onResponse: res => { response = res; } });
+    await until(() => asked);
+    response.emit('close');
+    tuned();
+    await until(() => callsTo('/LiveStreams/Close', 'POST').length === closes + 1);
+    assert.equal(callsTo(`/videos/${DASHED}/stream.ts`).length, streams, 'and the stream is not asked for');
+  } finally { jellyfin.tuning = null; }
+});
+
+test('live TV: a new start waits for the last stream to finish closing', async () => {
+  const cookie = await session();
+  const start = onResponse => request(`/api/library/live/stream?channelId=${LIVE_CHANNEL}&playbackId=live-again`, { cookie, onResponse });
+  let response, closed;
+  assert.equal((await start(res => { response = res; })).status, 200);
+  const closes = callsTo('/LiveStreams/Close', 'POST').length;
+  jellyfin.closing = new Promise(resolve => { closed = resolve; });
+  try {
+    response.emit('close');
+    await until(() => callsTo('/LiveStreams/Close', 'POST').length === closes + 1);
+    const again = start();
+    setTimeout(closed, 20);
+    assert.equal((await again).status, 200);
+  } finally { jellyfin.closing = null; }
+  await request('/api/playback/usage', { method: 'POST', cookie, body: { playbackId: 'live-again', state: 'stopped', leave: true } });
+});
+
+test('live TV: a failure to ask is not taken for a server without Live TV', async () => {
+  const cookie = await session();
+  jellyfin.liveInfoFails = true;
+  try { assert.equal((await request('/api/library/live/channels', { cookie })).status, 502, 'so the page offers to try again'); }
+  finally { jellyfin.liveInfoFails = false; }
+  assert.deepEqual((await request('/api/library/live/available', { cookie })).json, { enabled: true });
 });
 
 test('live TV: a server without it says so', async () => {

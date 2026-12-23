@@ -202,6 +202,7 @@
   "test/live-lease.test.js",
   "test/tuner-release.test.js",
   "test/live-hls.test.js",
+  "test/live-player.test.js",
   "public/screen-id.js",
   "page-logo.js",
   "xml-entities.js",
