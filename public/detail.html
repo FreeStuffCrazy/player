@@ -107,6 +107,7 @@
     import { hydrateIcons, iconEl } from "/icons.js";
     import { browseUrlFrom, browseUrlFor, carryBrowseView, readBrowseView, idFromKey } from "/browse-location.js";
     import { isResumable } from "/music-queue.js";
+    import { fetchJson, errorDetails } from "/load-error.js";
     hydrateIcons();
     const fmtTime = (s) => {
       s = Math.max(0, Math.floor(s || 0));
@@ -121,9 +122,7 @@
     async function main() {
       const params = new URLSearchParams(location.search);
       const key = params.get('key');
-      const res = await fetch(`/api/library/item/${key}`);
-      if (!res.ok) throw new Error(`${res.status}`);
-      const item = await res.json();
+      const item = await fetchJson(`/api/library/item/${key}`);
 
       document.getElementById('loading').style.display = 'none';
       document.getElementById('content').style.display = 'flex';
@@ -192,7 +191,10 @@
     }
 
     main().catch((err) => {
-      document.getElementById('loading').textContent = `Failed to load: ${err.message}`;
+      const details = document.createElement('small');
+      details.style.cssText = 'display:block;margin-top:8px;color:#999;overflow-wrap:anywhere';
+      details.textContent = errorDetails(err);
+      document.getElementById('loading').replaceChildren(`Failed to load: ${err.message}`, details);
     });
   </script>
 </body>

@@ -11,7 +11,7 @@ import { applyTrustProxy } from './trust-proxy.js';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
-import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
+import { sendUpstreamFailure } from './upstream-error.js';
 import { pageLogoUrl, servePagesWithLogo } from './page-logo.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
@@ -34,11 +34,6 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const APP_ORIGIN = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : null;
 if (process.env.NODE_ENV === 'production' && (!APP_ORIGIN || !APP_ORIGIN.startsWith('https://'))) throw new Error('Production requires an HTTPS APP_ORIGIN');
-
-// The 502 for a failed media-server call; it says so when the server could not be reached at all.
-function sendUpstreamFailure(res, err) {
-  res.status(502).json({ error: safeError(err), ...(isUnreachable(err) ? { code: MEDIA_SERVER_UNREACHABLE } : {}) });
-}
 
 // Handle asynchronous errors on both streams so disconnects and upstream timeouts
 // do not terminate the process.
@@ -312,7 +307,7 @@ app.get('/api/auth/me', async (req, res) => {
   const stateScope = crypto.createHash('sha256').update(`${installId}:saved-state:${source.id}:${stateServer}:${stateAccount || ''}:${profile || ''}:${user.title || ''}`).digest('hex').slice(0, 32);
   res.json({ ...user, ...(server ? { server } : {}), source: { id: source.id, type: source.type, name: source.name }, profiles: typeof source.auth.listHomeUsersForSession === 'function',
     quota, playbackScope, stateScope, ...(shareableAccountId(accountKey) ? { accountId: shareableAccountId(accountKey) } : {}), accountStreamInUse: await watchTimeMeter.atStreamLimit(viewerFor(req), accountKey), adminAvailable: await admin.available(req) });
-  } catch (err) { sendUpstreamFailure(res, err); }
+  } catch (err) { sendUpstreamFailure(req, res, err, { type: sourceFor(req)?.type }); }
 });
 
 // Lets the client skip its "direct to the media server" playback attempt
@@ -613,7 +608,8 @@ library.param('id', (req, res, next, id) => {
   if (!sourceFor(req).isValidId(id)) return res.status(400).json({ error: 'Invalid identifier' });
   next();
 });
-const libraryRoute = (read) => async (req, res) => {
+const libraryRoute = (read, { staysOnPage = false } = {}) => async (req, res) => {
+  const startedAt = Date.now();
   try {
     res.json(await read(sourceFor(req).library(req), req));
   } catch (err) {
@@ -629,7 +625,7 @@ const libraryRoute = (read) => async (req, res) => {
       const status = Number.isInteger(err.status) && err.status >= 500 && err.status < 600 ? err.status : 503;
       return res.status(status).json({ error, code: 'SERVER_UNAVAILABLE' });
     }
-    sendUpstreamFailure(res, err);
+    sendUpstreamFailure(req, res, err, { type: sourceFor(req)?.type, startedAt, staysOnPage });
   }
 };
 library.get('/libraries', libraryRoute(lib => lib.libraries()));
@@ -644,10 +640,10 @@ library.get('/library/:id', libraryRoute((lib, req) => lib.libraryItems(req.para
   size: whole(req.query.size, 1000) || undefined,
   // Only the albums of one genre (a music library's genre ID, as its `genres` view lists them).
   genre: typeof req.query.genre === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(req.query.genre) ? req.query.genre : undefined,
-})));
+}), { staysOnPage: true })); // a slow list or row does not send anyone to sign in: what has loaded stays
 // Plex's Recommended rows for a library; other servers have none, and the page shows Recently Added instead.
-library.get('/library/:id/hubs', libraryRoute((lib, req) => (typeof lib.recommendedHubs === 'function' ? lib.recommendedHubs(req.params.id) : [])));
-library.get('/library/:id/recentlyadded', libraryRoute((lib, req) => lib.recentlyAdded(req.params.id)));
+library.get('/library/:id/hubs', libraryRoute((lib, req) => (typeof lib.recommendedHubs === 'function' ? lib.recommendedHubs(req.params.id) : []), { staysOnPage: true }));
+library.get('/library/:id/recentlyadded', libraryRoute((lib, req) => lib.recentlyAdded(req.params.id), { staysOnPage: true }));
 library.get('/show/:id/episodes', libraryRoute((lib, req) => lib.showEpisodes(req.params.id)));
 library.get('/show/:id/seasons', libraryRoute((lib, req) => lib.showSeasons(req.params.id)));
 library.get('/season/:id/episodes', libraryRoute((lib, req) => lib.seasonEpisodes(req.params.id)));
@@ -704,7 +700,7 @@ library.get('/lyric/:id/:track', async (req, res) => {
     res.status(502).json({ error: safeError(err) });
   }
 });
-library.get('/ondeck', libraryRoute(lib => lib.continueWatching()));
+library.get('/ondeck', libraryRoute(lib => lib.continueWatching(), { staysOnPage: true }));
 // The episode after this one, and how far in the item counts as watched -- the
 // player offers Play Next from that point and moves on by itself at the end.
 library.get('/next/:id', libraryRoute(async (lib, req) => {

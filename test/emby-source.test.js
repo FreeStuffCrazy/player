@@ -355,3 +355,19 @@ test('a film lists its sound tracks, and a chosen one is asked of Emby', async (
   await send('/api/start?key=909');
   assert.equal(calls.findLast(call => call.path === '/videos/909/master.m3u8').params.has('AudioStreamIndex'), false);
 });
+
+test('a library of films is asked for a page at a time, in a fixed order, without the summaries', async () => {
+  const asked = () => calls.filter(call => call.path === `/Users/${USER_ID}/Items`).at(-1).params;
+  const timeout = AbortSignal.timeout;
+  const waits = [];
+  AbortSignal.timeout = ms => { waits.push(ms); return timeout.call(AbortSignal, ms); };
+  try { assert.equal((await send('/lib/call/libraryItems/77?start=1000&size=1000')).status, 200); } finally { AbortSignal.timeout = timeout; }
+  assert.ok(waits.includes(30000), 'a list is given longer than other requests');
+  assert.equal(asked().get('StartIndex'), '1000');
+  assert.equal(asked().get('Limit'), '1000');
+  assert.doesNotMatch(asked().get('Fields'), /Overview|Genres/);
+  assert.equal((await send('/lib/call/libraryItems/77?size=1000')).status, 200);
+  assert.equal(asked().get('StartIndex'), '0');
+  assert.equal((await send('/lib/items/77')).status, 200);
+  assert.equal(asked().get('Limit'), null, 'everything, when no page is asked for');
+});

@@ -226,8 +226,13 @@
       statusEl.classList.toggle('error', isError);
     }
 
-    if (new URLSearchParams(location.search).get('unreachable')) {
-      setStatus('Your media server could not be reached. Check that it is running, then sign in again.', true);
+    const arrived = new URLSearchParams(location.search);
+    if (arrived.get('unreachable')) {
+      // The reference is the one in the player's log, for whoever is asked about a screenshot of this.
+      const ref = /^[0-9a-f]{6}$/.test(arrived.get('ref') || '') ? ` (Ref ${arrived.get('ref')})` : '';
+      setStatus(arrived.get('unreachable') === 'timeout'
+        ? `Your media server took too long to answer. It may be busy; try again in a moment.${ref}`
+        : `Your media server could not be reached. Check that it is running, then sign in again.${ref}`, true);
     }
 
     function resetToSignIn() {

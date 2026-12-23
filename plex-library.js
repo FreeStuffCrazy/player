@@ -5,6 +5,7 @@ import { plexDeviceHeaders } from './plex-connection.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TEXT_FORMATS, TRACK_ID } from './subtitles.js';
 import { AUDIO_ID, defaultAudioTrack, describeAudioTrack, orderAudioTracks } from './audio-tracks.js';
 import { parseLyrics } from './lyrics.js';
+import { LIBRARY_LIST_TIMEOUT_MS } from './media-server-wait.js';
 
 const THUMBNAIL_PRESETS = {
   landscape: { width: 600, height: 338 },
@@ -33,15 +34,15 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   // possibly server-cached response where that ambiguity is risky --
   // sending a distinct, per-profile identifier removes it rather than
   // relying on Plex keying correctly off the token alone.
-  async function plexApi(path) {
+  async function plexApi(path, { timeoutMs = 10000 } = {}) {
     const headers = { Accept: 'application/json', 'X-Plex-Token': token, ...plexDeviceHeaders(productName) };
     if (clientId) headers['X-Plex-Client-Identifier'] = clientId;
     const res = await fetch(`${plexUrl}${path}`, {
       headers,
       redirect: 'error',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) throw new Error(`Plex API ${res.status}: ${res.statusText}`);
+    if (!res.ok) throw Object.assign(new Error(`Plex API ${res.status}: ${res.statusText}`), { status: res.status });
     return res.json();
   }
 
@@ -93,7 +94,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   async function libraryItems(id, { sort = 'addedAt:desc', start = 0, size, view, genre } = {}) {
     // A music library's genres (those of its albums), each opening the albums that have it.
     if (view === 'genres') {
-      const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/genre?type=9`);
+      const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/genre?type=9`, { timeoutMs: LIBRARY_LIST_TIMEOUT_MS });
       const all = (data.MediaContainer.Directory || []).map((d) => ({ ratingKey: String(d.key), type: 'genre', title: d.title, sortTitle: d.title }));
       all.sort((a, b) => a.title.localeCompare(b.title));
       return { total: all.length, items: size ? all.slice(start, start + size) : all };
@@ -106,7 +107,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       ...(genre && VIEW_TYPES[view] ? [`${VIEW_TYPES[view] === 10 ? 'album.genre' : 'genre'}=${encodeURIComponent(genre)}`] : []),
       ...(size ? [`X-Plex-Container-Start=${start}`, `X-Plex-Container-Size=${size}`] : []),
     ].join('&');
-    const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/all?${query}`);
+    const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/all?${query}`, { timeoutMs: LIBRARY_LIST_TIMEOUT_MS });
     if (view === 'tracks') return { total: data.MediaContainer.totalSize, items: (data.MediaContainer.Metadata || []).map(mapEpisode) };
     const items = (data.MediaContainer.Metadata || []).map((m) => {
       const media = m.Media?.[0];
