@@ -6,6 +6,11 @@
 export const MEDIA_SERVER_SLOW = 'MEDIA_SERVER_SLOW';
 export const RETRY_AFTER_SECONDS = 1;
 
+// How long to wait for a page of a library's list. A big library on slow hardware, or a server at the end of a slow
+// upload, needs longer than the 10 seconds everything else gets. (A server that is down still fails after 10: that is
+// how long fetch tries to connect.)
+export const LIBRARY_LIST_TIMEOUT_MS = 30_000;
+
 // True for the error AbortSignal.timeout() raises.
 export const isTimeout = err => err?.name === 'TimeoutError';
 

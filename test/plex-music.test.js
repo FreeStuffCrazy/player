@@ -187,7 +187,7 @@ test('the browse page has a view switch and loads in pages, and has no filter bo
   assert.doesNotMatch(page, /gridFilter|Filter this screen/);
   assert.match(page, /import \{ filterItems \} from "\/browse-filter\.js"/, 'the search matches by words, in any order');
   assert.match(page, /view: currentView/, 'the view is kept in the address, the player link and the detail link');
-  assert.match(page, /start=\$\{items\.length\}&size=\$\{LIBRARY_PAGE\}/);
+  assert.match(page, /loadPages\(\(start, size\) => fetchJson\(`\$\{base\}&start=\$\{start\}&size=\$\{size\}`/, 'every kind of library, not only music');
   assert.match(page, /if \(item\.type === 'album' && onLibraryPage\) skippedSeasons = true/);
 });
 
@@ -318,7 +318,7 @@ test('loading is a centered spinner, not words; messages are still words', () =>
   assert.match(page, /role="status"|setAttribute\('role', 'status'\)/, 'announced to screen readers');
   assert.doesNotMatch(page, /loadingEl\.textContent = [`'](?:Loading|Searching)/, 'no loading words');
   assert.doesNotMatch(page, /Loading \$\{/, 'nor "Loading <name>…"');
-  assert.match(page, /showMessage\(`Failed to load: \$\{err\.message\}`\)/, 'a failure still says so');
+  assert.match(page, /message\.textContent = `Failed to load: \$\{err\.message\}`/, 'a failure still says so');
   assert.match(page, /showMessage\('This playlist is empty'\)/);
   assert.match(page, /@media \(prefers-reduced-motion: reduce\)/);
 });
@@ -837,4 +837,17 @@ test('the player opens each queue entry the way it is: a video as a film (taking
   assert.match(player, /\(leavesFrame \? window\.parent\.location : location\)\.replace\(target\)/);
   assert.match(player, /if \(!track \|\| track\.video\) return;/, 'a video is not opened ahead as music');
   assert.match(player, /if \(!track \|\| track\.video \|\| movingOn/, 'a video is not skipped to in the music page');
+});
+
+test('a library of films is asked for a page at a time, and a failure keeps Plex\'s status', async () => {
+  asked.length = 0;
+  answers['/library/sections/1/all'] = { MediaContainer: { totalSize: 2500, Metadata: [{ ratingKey: '1', type: 'movie', title: 'A Film' }] } };
+  const timeout = AbortSignal.timeout;
+  const waits = [];
+  AbortSignal.timeout = ms => { waits.push(ms); return timeout.call(AbortSignal, ms); };
+  const page = await library.libraryItems('1', { sort: 'titleSort', start: 1000, size: 1000 }).finally(() => { AbortSignal.timeout = timeout; });
+  assert.deepEqual(waits, [30000]);
+  assert.deepEqual(asked, ['/library/sections/1/all?sort=titleSort&X-Plex-Container-Start=1000&X-Plex-Container-Size=1000']);
+  assert.equal(page.total, 2500);
+  await assert.rejects(library.libraryItems('404', {}), (error) => error.status === 404);
 });

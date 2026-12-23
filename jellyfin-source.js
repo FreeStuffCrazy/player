@@ -10,7 +10,7 @@ import { createCookieSealer, packSession, unpackSession, SESSION_COOKIE_NAME } f
 import { adminSpec, adminConfigured } from './admin-auth.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TRACK_ID } from './subtitles.js';
 import { askedAudioTrack, audioTracksOfSource } from './audio-tracks.js';
-import { isTimeout, sendMediaServerSlow } from './media-server-wait.js';
+import { LIBRARY_LIST_TIMEOUT_MS, isTimeout, sendMediaServerSlow } from './media-server-wait.js';
 
 const LOGIN_COOKIE_NAME = 'freeStuffCrazyPlayerJellyfinLogin';
 const LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -482,6 +482,8 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
   // ---- Library ------------------------------------------------------------
 
   const userQuery = (credential, values = {}) => new URLSearchParams({ userId: credential.userId, ...values });
+  // A library's list shows no summary or genres, which are most of the size of an item.
+  const LIST_FIELDS = 'ProductionYear,ChildCount,RecursiveItemCount';
   const ITEM_FIELDS = 'ProductionYear,Overview,Genres,ChildCount,RecursiveItemCount,ParentId,PrimaryImageAspectRatio';
 
   function thumbnailUrl(item, imageType, preset) {
@@ -645,7 +647,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
 
   function library(req) {
     const credential = credentialFor(req);
-    const items = query => api(`/Items?${userQuery(credential, query)}`, { credential });
+    const items = (query, options) => api(`/Items?${userQuery(credential, query)}`, { credential, ...options });
     // Whether an id is a music artist (its children are albums) rather than a show.
     // (An id is only unique within its server, so the answer is kept per server.)
     const isArtist = async id => {
@@ -719,10 +721,11 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     return {
       libraries: () => libraries(credential),
       async libraryItems(libraryId, { sort, view, start, size, genre } = {}) {
+        const patient = { timeoutMs: LIBRARY_LIST_TIMEOUT_MS };
         // A music library's genres, each opening the albums that have it.
         if (view === 'genres') {
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
-          const data = await api(`/MusicGenres?${userQuery(credential, { ParentId: libraryId, SortBy: 'SortName', SortOrder: 'Ascending', ...paging })}`, { credential });
+          const data = await api(`/MusicGenres?${userQuery(credential, { ParentId: libraryId, SortBy: 'SortName', SortOrder: 'Ascending', ...paging })}`, { credential, ...patient });
           return { total: data.TotalRecordCount, items: (data.Items || []).map(item => ({ ratingKey: String(item.Id), type: 'genre', title: item.Name, sortTitle: item.SortName || item.Name })) };
         }
         // A genre's albums or tracks: whatever carries the genre, a track or its album (servers tag either), with the
@@ -738,11 +741,15 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
           const order = { SortBy: MUSIC_ORDER[view], SortOrder: 'Ascending' };
           const data = view === 'artists'
-            ? await api(`/Artists/AlbumArtists?${userQuery(credential, { ParentId: libraryId, Fields: ITEM_FIELDS, ...order, ...paging })}`, { credential })
-            : await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', Fields: ITEM_FIELDS, ...order, ...paging });
+            ? await api(`/Artists/AlbumArtists?${userQuery(credential, { ParentId: libraryId, Fields: ITEM_FIELDS, ...order, ...paging })}`, { credential, ...patient })
+            : await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', Fields: ITEM_FIELDS, ...order, ...paging }, patient);
           return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
         }
-        const data = await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo', Fields: ITEM_FIELDS, ...sortParams(sort) });
+        // Films and shows, in pages. Titles that sort alike need a fixed order between them, or a page could repeat one and miss another.
+        const paging = size ? { StartIndex: String(Number.isInteger(start) ? start : 0), Limit: String(size) } : {};
+        const order = sortParams(sort);
+        if (size && order.SortBy !== 'DateCreated') order.SortBy += ',DateCreated';
+        const data = await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo', Fields: LIST_FIELDS, ...order, ...paging }, patient);
         return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
       },
       async recentlyAdded(libraryId) {
