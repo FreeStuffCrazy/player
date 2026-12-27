@@ -20,7 +20,9 @@ export function createPlexIdentityLookup({ fetchImpl = fetch, headers = {}, now 
       }
       const user = await response.json();
       if (!/^\d+$/.test(String(user.id || ''))) throw new Error('Invalid Plex account identity');
-      const confirmedEmail = user.confirmed === true && typeof user.email === 'string'
+      const emailConfirmed = user.confirmed === true || user.confirmed === 1
+        || user.confirmed === '1' || user.confirmed === 'true';
+      const confirmedEmail = emailConfirmed && typeof user.email === 'string'
         ? user.email.trim().toLowerCase() : null;
       const username = typeof user.username === 'string' ? user.username.trim().slice(0, 120) : '';
       return { id: String(user.id), confirmedEmail, username };
