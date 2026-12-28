@@ -20,6 +20,21 @@ test('different accounts never share identity and cached identities expire',asyn
  const lookup=createPlexAccountLookup({now:()=>time,fetchImpl:async(_,options)=>{calls++;return Response.json({id:options.headers['X-Plex-Token']==='owner'?123:456});}});
  assert.equal(await lookup('owner'),'123');assert.equal(await lookup('other'),'456');time=300001;await lookup('owner');assert.equal(calls,3);
 });
+test('confirmed email accepts Plex boolean and serialized confirmation flags', async () => {
+  for (const confirmed of [true, 1, '1', 'true']) {
+    const lookup = createPlexIdentityLookup({
+      fetchImpl: async () => Response.json({ id: 123, email: ' Owner@Example.Test ', confirmed }),
+    });
+    assert.deepEqual(await lookup(String(confirmed)), { id: '123', confirmedEmail: 'owner@example.test', username: '' });
+  }
+  for (const confirmed of [false, 0, 'false', undefined]) {
+    const lookup = createPlexIdentityLookup({
+      fetchImpl: async () => Response.json({ id: 123, email: 'owner@example.test', confirmed }),
+    });
+    assert.equal((await lookup(String(confirmed)))?.confirmedEmail, null);
+  }
+});
+
 test('admin identity uses the email confirmed by Plex', async () => {
   const lookup = createPlexIdentityLookup({
     fetchImpl: async (_, options) => Response.json({

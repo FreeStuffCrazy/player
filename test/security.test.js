@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createLoginTransactions, parseCookies, rateLimit, readBodyText, sameOriginRequests, securityHeaders, avatarUrl, fetchAvatar, mediaProxyPath, safeError } from '../security.js';
 import { safeReturnPath } from '../public/safe-navigation.js';
 import { renderMetadata } from '../public/metadata.js';
@@ -60,7 +61,7 @@ test('cross-origin state changes are denied while Tesla document returns remain 
 
 function cspFor(reqPath) {
   const headers = {};
-  securityHeaders(new URL('../public', import.meta.url).pathname)(
+  securityHeaders(fileURLToPath(new URL('../public', import.meta.url)))(
     { secure: true, path: reqPath },
     { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } },
     () => {},
@@ -75,7 +76,10 @@ test('CSP permits exact app scripts, local canvas workers, and no inline event h
   assert.doesNotMatch(policy.split('script-src')[1].split(';')[0], /unsafe-inline/);
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    if (match[1].trim()) assert.ok(policy.includes(crypto.createHash('sha256').update(match[1]).digest('base64')));
+    if (match[1].trim()) {
+      const script = match[1].replace(/\r\n?/g, '\n');
+      assert.ok(policy.includes(crypto.createHash('sha256').update(script).digest('base64')));
+    }
   }
   assert.equal(headers['X-Frame-Options'], 'SAMEORIGIN', 'the browse page holds the music player in a frame');
   assert.match(policy, /frame-ancestors 'self'/);
@@ -86,6 +90,19 @@ test('CSP permits exact app scripts, local canvas workers, and no inline event h
   }
   assert.equal(cspFor('/api/library/libraries')['X-Frame-Options'], 'DENY');
   assert.ok(headers['Strict-Transport-Security']);
+});
+
+test('CSP inline-script hashes match browser-normalized line endings', () => {
+  const headers = {};
+  securityHeaders(fileURLToPath(new URL('../public', import.meta.url)))(
+    { secure: true, path: '/login' },
+    { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } },
+    () => {},
+  );
+  const html = readFileSync(new URL('../public/login.html', import.meta.url), 'utf8');
+  const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].find(match => match[1].trim())[1];
+  const browserHash = crypto.createHash('sha256').update(script.replace(/\r\n?/g, '\n')).digest('base64');
+  assert.ok(headers['Content-Security-Policy'].includes(browserHash));
 });
 
 test('CSP script hashes are scoped to the page actually being served, re-read fresh each request', () => {
@@ -203,7 +220,7 @@ test('direct Plex manifests authenticate segments but retain controlled nested p
 });
 
 test('player CSP isolates tenant origins and forbids caching personalized pages', () => {
-  const middleware = securityHeaders(new URL('../public', import.meta.url).pathname, {
+  const middleware = securityHeaders(fileURLToPath(new URL('../public', import.meta.url)), {
     mediaOriginForRequest: req => req.plexOrigin,
   });
   function headersFor(plexOrigin, page = '/canvas2') {
