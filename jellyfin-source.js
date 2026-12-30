@@ -10,6 +10,8 @@ import { createCookieSealer, packSession, unpackSession, SESSION_COOKIE_NAME } f
 import { adminSpec, adminConfigured } from './admin-auth.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TRACK_ID } from './subtitles.js';
 import { askedAudioTrack, audioTracksOfSource } from './audio-tracks.js';
+import { fetchMedia } from './media-fetch.js';
+import { createBriefCache } from './brief-cache.js';
 import { LIBRARY_LIST_TIMEOUT_MS, isTimeout, sendMediaServerSlow } from './media-server-wait.js';
 
 const LOGIN_COOKIE_NAME = 'freeStuffCrazyPlayerJellyfinLogin';
@@ -107,6 +109,9 @@ export const tenantServersOf = plugins => plugins.find(plugin => typeof plugin.j
 // other failures show a generic message. An optional maxBitrate(url) returns
 // a kbps cap for a server's streams, or null; an optional displayAddress(url)
 // returns what to type to sign in to that server, when the URL itself isn't it.
+// For the log only: an optional route(url) names how a server is reached (one word,
+// "direct" if absent), and an optional answeredBy(response) names what answered in the
+// server's place (one word), or null when the answer is the server's own.
 // With that plugin JELLYFIN_URL is
 // optional; without one, every user must give theirs.
 export async function createJellyfinSource({ id = 'jellyfin', config, plugins = [], store, pipeUpstream, env = process.env, fetchImpl = (...args) => fetch(...args), signedIn = null }) {
@@ -167,12 +172,28 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     return response;
   }
 
+  // How a server is reached, in a word for the log.
+  // (These two hooks are only for the log: one that throws must not hide what actually went wrong.)
+  const quietly = ask => { try { return ask() || null; } catch { return null; } };
+  const routeTo = server => (server && !server.home && quietly(() => tenantServers?.route?.(server.url))) || 'direct';
+
   async function api(path, options) {
+    try {
+      return await readJson(path, options);
+    } catch (error) {
+      // Any failure (a timeout too) carries the route it took, for the log.
+      if (error && typeof error === 'object') error.via = routeTo(options?.server ?? (options?.credential ? serverOf(options.credential) : HOME));
+      throw error;
+    }
+  }
+
+  async function readJson(path, options) {
     const response = await request(path, options);
     if (!response.ok) {
-      await response.body?.cancel();
       const error = new Error(`Jellyfin API ${response.status}`);
       error.status = response.status;
+      error.answeredBy = quietly(() => tenantServers?.answeredBy?.(response));
+      await response.body?.cancel();
       throw error;
     }
     if (response.status === 204) return null;
@@ -405,8 +426,15 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         // The plugin's fetch may explain a failure it can diagnose (such as an
         // untrusted certificate) in error.userMessage, written for the user.
         const message = typeof error?.userMessage === 'string' ? error.userMessage.slice(0, 200) : 'Could not reach a Jellyfin server at that address.';
-        throw Object.assign(new Error(message), { status: 400 });
+        throw Object.assign(new Error(message), { status: 400, cause: error });
       }
+    }
+    // Why a sign-in could not start, for the log. Addresses are left out: they identify whose server it is.
+    function logSignInFailure(err, address) {
+      const scrub = text => (address ? String(text).split(address).join('[address]') : String(text))
+        .replace(/\S*(?::\/\/(?=\S)|[a-z0-9-]\.[a-z0-9]|[0-9a-f]*:[0-9a-f]*:)\S*/gi, '[address]').slice(0, 200);
+      const cause = err.cause?.cause?.code || err.cause?.code || err.cause?.status || (err.cause && scrub(err.cause.message));
+      console.warn(`[signin] server=jellyfin step=start status=${err.status === 400 ? 400 : 502} typed=${address ? 'yes' : 'no'} reason="${scrub(err.message)}"${cause ? ` cause="${cause}"` : ''}`);
     }
     // The sign-in in progress, from its cookie; null if expired or its server is gone.
     function pendingSignIn(req) {
@@ -418,8 +446,8 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
 
     // Quick Connect when the server allows it, otherwise the password form.
     app.post('/api/auth/jellyfin/start', async (req, res) => {
+      const address = typeof req.body?.server === 'string' ? req.body.server.trim().slice(0, 2048) : '';
       try {
-        const address = typeof req.body?.server === 'string' ? req.body.server.trim().slice(0, 2048) : '';
         const { server, info } = await signInServer(address);
         const deviceId = crypto.randomUUID();
         // What they typed (an address, or a name a server plugin understands),
@@ -435,6 +463,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         setLoginCookie(res, { ...state, secret: started.Secret });
         res.json({ mode: 'quickconnect', code: started.Code, serverName: info.name });
       } catch (err) {
+        logSignInFailure(err, address);
         if (err.status === 400) return res.status(400).json({ error: err.message });
         res.status(502).json({ error: 'Could not reach the Jellyfin server.' });
       }
@@ -553,7 +582,7 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
     return {
       ratingKey: item.Id,
       title: item.Name,
-      ...(MUSIC_TYPES.has(type) ? { sortTitle: item.SortName || item.Name } : {}),
+      ...(MUSIC_TYPES.has(type) ? { sortTitle: item.SortName || undefined } : {}),
       year: item.ProductionYear,
       type,
       thumbnail: thumbnailUrl(item, 'Primary', presetFor(type, 'poster')) || (type === 'album' ? artistArt(item, 'square') : null),
@@ -619,8 +648,8 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
   }
 
   // Just each library's ID, name and type, for code that only needs to find one.
-  async function libraryList(credential) {
-    const views = await api(`/UserViews?${userQuery(credential)}`, { credential });
+  async function libraryList(credential, options = {}) {
+    const views = await api(`/UserViews?${userQuery(credential)}`, { credential, ...options });
     return (views.Items || [])
       .filter(view => LIBRARY_TYPES[view.CollectionType])
       .map(view => ({ id: view.Id, title: view.Name, type: LIBRARY_TYPES[view.CollectionType], ...(view.CollectionType === 'music' ? { views: MUSIC_VIEWS } : {}) }));
@@ -641,6 +670,73 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       streams: (source?.MediaStreams || []).filter(stream => stream.Type === 'Subtitle' && Number.isInteger(stream.Index) && TRACK_ID.test(String(stream.Index))),
     };
   }
+
+  // Lists whose usual request the server fails on, and how to ask for them instead: one per user, library and view.
+  const simplerLists = new Map(); // key -> { mode, failures, memo, until }
+  // Kept for a day after its last use: someone who comes back to a list after a break asks for its next page,
+  // which can only be had the way the pages before it were.
+  const SIMPLER_LIST_MS = 24 * 60 * 60 * 1000;
+  const RETRY_ROOM_MS = 2000; // no point in starting another request with less time than this
+
+  // A library's list, asked for again more simply if the server itself answers 500: some servers fail on the usual
+  // request though the library is fine. The log says whether that helped, which tells a request the server cannot
+  // handle from a server that is broken.
+  //   plain:  the very same list without the extra fields, so it can stand in for any page.
+  //   narrow: only what this kind of library holds (optional). That can be a different list, whose pages do not line
+  //           up with the usual one's, so it is only turned to at the start, and then used for every page after.
+  // All of it together takes no longer than one list request may.
+  async function listOrSimpler(credential, { libraryId, view = '', start }, { usual, plain, narrow = null }) {
+    const key = [accountKeyOf(credential), credential.userId, libraryId, view].join('|');
+    const deadline = Date.now() + LIBRARY_LIST_TIMEOUT_MS;
+    const left = () => Math.max(1, deadline - Date.now());
+    let known = simplerLists.get(key);
+    if (known && known.until <= Date.now()) { simplerLists.delete(key); known = undefined; }
+    // A single failure may have been a passing one, so a list asked for from its start gets a second chance the usual
+    // way. A later page of a narrow list cannot: it has to be had the way the pages before it were.
+    if (known && (known.failures >= 2 || (start && known.mode === 'narrow'))) {
+      try {
+        const data = await (known.mode === 'narrow' ? narrow : plain)(left(), known.memo);
+        known.until = Date.now() + SIMPLER_LIST_MS; // for as long as it goes on working
+        return data;
+      } catch (error) {
+        // The remembered way has stopped working: a list being started again tries every way afresh.
+        if (start || error?.status !== 500 || error.answeredBy) throw error;
+        simplerLists.delete(key);
+        known = undefined;
+      }
+    }
+    const remember = (mode, failures, memo) => {
+      simplerLists.delete(key);
+      if (simplerLists.size >= 500) simplerLists.delete(simplerLists.keys().next().value);
+      simplerLists.set(key, { mode, failures, memo, until: Date.now() + SIMPLER_LIST_MS });
+    };
+    try {
+      const data = await usual(left());
+      simplerLists.delete(key);
+      return data;
+    } catch (error) {
+      if (error?.status !== 500 || error.answeredBy) throw error;
+      for (const [mode, ask] of [['plain', plain], ...(narrow && !start ? [['narrow', narrow]] : [])]) {
+        if (left() < RETRY_ROOM_MS) break;
+        const startedAt = Date.now();
+        const note = result => console.warn(`[upstream] simpler-list library=${libraryId} server=jellyfin via=${error.via} after=500 tried=${mode} result=${result}`
+          + `${Number.isInteger(start) ? ` start=${start}` : ''} ms=${Date.now() - startedAt}`);
+        const memo = {};
+        try {
+          const data = await ask(left(), memo);
+          note('ok');
+          remember(mode, (known?.failures ?? 0) + 1, memo);
+          return data;
+        } catch (next) {
+          note(Number.isInteger(next?.status) ? next.status : isTimeout(next) ? 'timeout' : 'failed');
+          if (next?.status !== 500) break;
+        }
+      }
+      throw error; // the first failure is the one to explain
+    }
+  }
+
+  const genreCache = createBriefCache({ ttlMs: 2 * 60 * 1000, maximum: 10 });
 
   // Which ids are music artists, so an artist is not looked up again each time its page is opened.
   const kindOfId = new Map();
@@ -726,12 +822,13 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         if (view === 'genres') {
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
           const data = await api(`/MusicGenres?${userQuery(credential, { ParentId: libraryId, SortBy: 'SortName', SortOrder: 'Ascending', ...paging })}`, { credential, ...patient });
-          return { total: data.TotalRecordCount, items: (data.Items || []).map(item => ({ ratingKey: String(item.Id), type: 'genre', title: item.Name, sortTitle: item.SortName || item.Name })) };
+          return { total: data.TotalRecordCount, items: (data.Items || []).map(item => ({ ratingKey: String(item.Id), type: 'genre', title: item.Name, sortTitle: item.SortName || undefined })) };
         }
         // A genre's albums or tracks: whatever carries the genre, a track or its album (servers tag either), with the
         // tracks of the albums that have it and the albums of the tracks that have it.
         if (genre && (view === 'albums' || view === 'tracks')) {
-          const contents = await genreContents(libraryId, genre);
+          // Every page and both views come from one read of the genre, which can take dozens of requests.
+          const contents = await genreCache.get([accountKeyOf(credential), credential.userId, libraryId, genre].join('|'), () => genreContents(libraryId, genre));
           const list = view === 'albums' ? contents.albums : contents.tracks;
           const from = Number.isInteger(start) ? start : 0;
           return { total: list.length, items: list.slice(from, size ? from + size : undefined).map(mapListItem) };
@@ -740,16 +837,30 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
         if (MUSIC_ORDER[view]) {
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
           const order = { SortBy: MUSIC_ORDER[view], SortOrder: 'Ascending' };
-          const data = view === 'artists'
-            ? await api(`/Artists/AlbumArtists?${userQuery(credential, { ParentId: libraryId, Fields: ITEM_FIELDS, ...order, ...paging })}`, { credential, ...patient })
-            : await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', Fields: ITEM_FIELDS, ...order, ...paging }, patient);
+          const list = (fields, timeoutMs) => (view === 'artists'
+            ? api(`/Artists/AlbumArtists?${userQuery(credential, { ParentId: libraryId, ...fields, ...order, ...paging })}`, { credential, timeoutMs })
+            : items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', ...fields, ...order, ...paging }, { timeoutMs }));
+          const data = await listOrSimpler(credential, { libraryId, view, start }, {
+            usual: timeoutMs => list({ Fields: `${ITEM_FIELDS},SortName` }, timeoutMs), plain: timeoutMs => list({}, timeoutMs),
+          });
           return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
         }
         // Films and shows, in pages. Titles that sort alike need a fixed order between them, or a page could repeat one and miss another.
         const paging = size ? { StartIndex: String(Number.isInteger(start) ? start : 0), Limit: String(size) } : {};
         const order = sortParams(sort);
         if (size && order.SortBy !== 'DateCreated') order.SortBy += ',DateCreated';
-        const data = await items({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo', Fields: LIST_FIELDS, ...order, ...paging }, patient);
+        // Never grouped into collections, whatever the server is set to: a collection is not something the pages can open.
+        const list = (query, timeoutMs) => items({ ParentId: libraryId, Recursive: 'true', CollapseBoxSetItems: 'false', ...query, ...order, ...paging }, { timeoutMs });
+        const everything = { IncludeItemTypes: 'Movie,Series,Video,MusicVideo' };
+        const data = await listOrSimpler(credential, { libraryId, start }, {
+          usual: timeoutMs => list({ ...everything, Fields: LIST_FIELDS }, timeoutMs),
+          plain: timeoutMs => list(everything, timeoutMs), // without counting what is in each show
+          narrow: async (timeoutMs, memo) => {
+            const startedAt = Date.now();
+            memo.type ??= (await libraryList(credential, { timeoutMs: Math.min(10000, timeoutMs) })).find(entry => entry.id === libraryId)?.type || 'unknown';
+            return list({ IncludeItemTypes: { movie: 'Movie', show: 'Series' }[memo.type] || 'Movie,Video,MusicVideo' }, Math.max(1, timeoutMs - (Date.now() - startedAt)));
+          },
+        });
         return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
       },
       async recentlyAdded(libraryId) {
@@ -1149,12 +1260,10 @@ export async function createJellyfinSource({ id = 'jellyfin', config, plugins = 
       query.set('DeviceId', credential.deviceId);
       const server = serverOf(credential);
       const upstreamUrl = `${server.url}/${path}?${query}`;
-      const upstream = await server.fetch(upstreamUrl, {
+      // The server answers once the segment is encoded; a seek can take a few seconds.
+      const upstream = await fetchMedia(upstreamUrl, {
         headers: { Authorization: authorization({ deviceId: credential.deviceId, token: credential.accessToken }) },
-        redirect: 'error',
-        // Jellyfin answers once the segment is encoded; a seek can take a few seconds.
-        signal: AbortSignal.timeout(30000),
-      });
+      }, { answerMs: 30000, fetchImpl: server.fetch });
       const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
       if (!upstream.ok) { await upstream.body?.cancel(); return res.status(upstream.status).end(); }
       if (!/^(video\/|audio\/|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|octet-stream))/.test(contentType)) { await upstream.body?.cancel(); return res.status(502).end(); }

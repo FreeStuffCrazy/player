@@ -25,7 +25,7 @@ function retryAfterMs(response) {
 }
 
 export function createRetryingFetch({
-  fetchFn = (...args) => fetch(...args), budgetMs = MEDIA_RETRY_BUDGET_MS, onWaiting = () => {},
+  fetchFn = (...args) => fetch(...args), budgetMs = MEDIA_RETRY_BUDGET_MS, onWaiting = () => {}, onGone = () => {},
   sleep = defaultSleep, now = () => Date.now(),
 } = {}) {
   return async function retryingFetch(resource, init = {}) {
@@ -36,6 +36,8 @@ export function createRetryingFetch({
       let error = null;
       try { response = await fetchFn(resource, init); } catch (err) { error = err; }
       const done = () => { if (error) throw error; return response; };
+      // The media server has ended the stream (410): nothing more will come from it, however often it is asked.
+      if (response?.status === 410 && !init.signal?.aborted) onGone();
       // A request the player cancelled, or an answer that is not about waiting, is final.
       if (init.signal?.aborted || (response && !RETRY_STATUSES.has(response.status))) return done();
       const wait = Math.min(MAX_DELAY_MS, retryAfterMs(response) ?? delay);

@@ -158,6 +158,9 @@ test('avatar proxy rejects non-HTTPS, arbitrary ports, paths and redirect destin
     calls++; return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/private' } });
   }));
   assert.equal(calls, 1);
+  // The log is told which host was refused, but not the path or query.
+  await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response(null, { status: 302, headers: { location: 'https://images.example/user/abc?token=x' } })),
+    { message: 'Avatar redirect refused: https://images.example' });
   await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response('<script>', { headers: { 'content-type': 'text/html' } })));
   await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1), { headers: { 'content-type': 'image/png' } })), /too large/);
 });
@@ -195,6 +198,23 @@ test('playback capacity, idle cleanup and concurrent starts are bounded', async 
   release(); await pending; time = 101; await sessions.prune();
   assert.deepEqual(stopped, ['a']);
   await sessions.run('two', state => { state.active = { sessionId: 'b' }; });
+});
+
+test('a stream stopped for being idle is remembered until another is started', async () => {
+  let time = 0; const stopped = [];
+  const sessions = createPlaybackSessions({ idleMs: 100, now: () => time, stop: async active => stopped.push(active.sessionId) });
+  const start = (sessionId, playbackId) => sessions.run('one', state => { state.active = { sessionId }; state.playbackId = playbackId; });
+  await start('a', 'page-a');
+  assert.equal(sessions.streamOf('one', 'page-a').sessionId, 'a');
+  assert.equal(sessions.streamOf('one', 'page-b'), null);
+  time = 90; sessions.streamOf('one', 'page-a');
+  assert.equal(sessions.wentIdle('one', 'page-a'), false);
+  time = 101; await sessions.prune();
+  assert.deepEqual(stopped, ['a'], 'looking at a stream does not keep it');
+  assert.equal(sessions.wentIdle('one', 'page-a'), true);
+  assert.equal(sessions.wentIdle('one', 'page-b'), false);
+  await start('b', 'page-b');
+  assert.equal(sessions.wentIdle('one', 'page-a'), false);
 });
 
 test('upstream error diagnostics cannot expose tokens to clients', () => {
@@ -330,4 +350,22 @@ test('an inline script whose end tag has spaces or attributes in it is still has
       assert.ok(headers['Content-Security-Policy'].includes(crypto.createHash('sha256').update(body).digest('base64')), `the script ended by ${JSON.stringify(end)} is allowed by its hash`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('on plain HTTP, where a browser says nothing about where a GET came from, our own pages still can', () => {
+  const guard = sameOriginRequests('', new Set(['/api/start']), { sessionOf: req => req.session });
+  const run = ({ session = 'ann', headers = {}, query = {}, path = '/api/start' }) => {
+    let status = 200;
+    guard({ method: 'GET', path, protocol: 'http', session, query, get: key => ({ host: '192.168.0.10:3000', ...headers })[key] }, { status(code) { status = code; return this; }, json() {} }, () => {});
+    return status;
+  };
+  const SCREEN = 'front-screen-0001';
+  assert.equal(run({ query: { screen: SCREEN } }), 403, 'an address alone could be a link on another site');
+  assert.equal(run({ headers: { 'x-player-screen': SCREEN } }), 200, 'another site cannot send this header');
+  assert.equal(run({ query: { screen: SCREEN } }), 200, 'a media player loading the address itself, once the page has been heard from');
+  assert.equal(run({ query: { screen: SCREEN }, session: 'bob' }), 403, 'only for the session whose screen it is');
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-site': 'cross-site' } }), 403);
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-site': 'none' } }), 403);
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-mode': 'navigate' } }), 403);
+  assert.equal(run({ headers: { 'x-player-screen': SCREEN, origin: 'http://evil.example' } }), 403);
 });

@@ -154,7 +154,7 @@ function plexServerSection(server) {
   return section;
 }
 
-function openSwitchUserOverlay({ adminAvailable, profiles = true, title: userTitle, source, server }) {
+function openSwitchUserOverlay({ adminAvailable, profiles = true, title: userTitle, source, server, version }) {
   const overlay = document.createElement('div');
   overlay.style.cssText = `
     position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 1000;
@@ -276,6 +276,14 @@ function openSwitchUserOverlay({ adminAvailable, profiles = true, title: userTit
     }
   });
   card.appendChild(logoutEverywhere);
+
+  // Which copy of the player this is, to pass on when reporting a problem.
+  if (typeof version === 'string' && version) {
+    const versionLine = document.createElement('div');
+    versionLine.textContent = `Version ${version}`;
+    versionLine.style.cssText = 'margin-top:20px;color:#999;font-size:13px;user-select:text;-webkit-user-select:text;';
+    card.appendChild(versionLine);
+  }
 
   document.body.appendChild(overlay);
 

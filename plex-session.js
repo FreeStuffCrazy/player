@@ -6,6 +6,7 @@
 // race.
 
 import { isTimeout } from './media-server-wait.js';
+import { MEDIA_STALL_MS, fetchMedia } from './media-fetch.js';
 
 const RETRY_DELAYS_MS = [0, 250, 500, 1000];
 // A missing session must stay missing this long before it counts as gone.
@@ -63,16 +64,12 @@ export function createPlexSessionProbe({ baseUrl, token }) {
   return probe;
 }
 
-async function fetchWithTimeout(url, init, timeoutMs) {
-  return fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
-}
-
 // Fetches a Plex HLS segment, retrying a 404 (segment not encoded yet) until the budget runs out. The
 // session-health probe decides whether the session itself is gone, but only a session that stays gone is
 // believed: after a seek Plex restarts its transcoder, and for a moment the session is missing from its list
 // while it comes back. Returns { response, expired, slow }: slow when Plex has not answered within the
 // budget (a cold drive or a transcoder still starting), which the proxy turns into a 503 the player retries.
-export async function fetchPlexSegment(url, { headers, probe, session, budgetMs = SEGMENT_BUDGET_MS, confirmExpiredMs = EXPIRED_CONFIRM_MS, retryDelaysMs = RETRY_DELAYS_MS } = {}) {
+export async function fetchPlexSegment(url, { headers, probe, session, budgetMs = SEGMENT_BUDGET_MS, confirmExpiredMs = EXPIRED_CONFIRM_MS, retryDelaysMs = RETRY_DELAYS_MS, stallMs = MEDIA_STALL_MS } = {}) {
   const deadline = Date.now() + budgetMs;
   let expiredSince = null;
   let response = null;
@@ -83,7 +80,7 @@ export async function fetchPlexSegment(url, { headers, probe, session, budgetMs 
 
     const remaining = Math.max(1000, deadline - Date.now());
     try {
-      response = await fetchWithTimeout(url, { headers }, remaining);
+      response = await fetchMedia(url, { headers }, { answerMs: remaining, stallMs });
     } catch (err) {
       if (isTimeout(err)) return { response: null, expired: false, slow: true };
       throw err;

@@ -112,6 +112,7 @@
        a runaway scroll that rockets to the bottom of the list. */
     #gridTop, #gridBottom, .grid { overflow-anchor: none; }
     .card { cursor: pointer; }
+    .card.starting { opacity: .55; transition: opacity .15s; }
     .loadErrorDetails { margin: 8px 0 0; font-size: 13px; color: #999; overflow-wrap: anywhere; }
     .loadErrorAction { margin-top: 12px; min-height: 44px; padding: 10px 18px; border-radius: 8px; border: 1px solid #555; background: #222; color: #eee; font: inherit; cursor: pointer; }
     .card .thumbWrap { position: relative; border-radius: 6px; overflow: hidden; background: #222; }
@@ -815,7 +816,7 @@
       action.className = 'loadErrorAction';
       if (err.status === 401 || err.upstreamStatus === 401) {
         action.textContent = 'Sign in again';
-        action.addEventListener('click', () => { location.href = '/login'; });
+        action.addEventListener('click', () => { location.href = `/login?${new URLSearchParams({ again: '1', return: location.pathname + location.search })}`; });
       } else {
         action.textContent = 'Try again';
         action.addEventListener('click', () => location.reload());
@@ -1059,7 +1060,12 @@
     // added to the list after it. A source (or a library) with none to offer, or one that is slow to say,
     // plays the track's own list from it, as before.
     const SIMILAR_WAIT_MS = 2500;
+    let latestTrackTap = 0;
     async function playTrackWithSimilar(track) {
+      const tap = ++latestTrackTap;
+      const view = viewGuard.current();
+      const card = gridState.cardCache?.cards.get(track);
+      card?.classList.add('starting'); // it can be a moment before the player opens
       let similar = [];
       try {
         similar = await Promise.race([
@@ -1067,6 +1073,8 @@
           new Promise((resolve) => setTimeout(() => resolve([]), SIMILAR_WAIT_MS)),
         ]);
       } catch { /* the track's own list */ }
+      card?.classList.remove('starting');
+      if (tap !== latestTrackTap || !view.isCurrent()) return; // another track was chosen, or another screen opened
       const more = (Array.isArray(similar) ? similar : []).filter((item) => item.type === 'track' && item.ratingKey !== track.ratingKey);
       if (!more.length) { playTrackFromList(track); return; }
       playQueue({ label: `Similar to ${track.title}`, items: [track, ...more], start: 0 });
@@ -1484,7 +1492,7 @@
       const firstRow = Math.max(0, Math.floor(scrolledPast / rowHeight) - GRID_ROW_BUFFER);
       const lastRow = Math.min(totalRows - 1, Math.ceil((scrolledPast + viewportHeight) / rowHeight) + GRID_ROW_BUFFER);
 
-      const range = `${firstRow}-${lastRow}`;
+      const range = `${firstRow}-${lastRow}x${columns}`; // the same rows hold other cards once the columns change
       if (gridState.renderedRange === range) return;
       gridState.renderedRange = range;
 

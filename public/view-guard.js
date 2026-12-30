@@ -7,6 +7,11 @@ export function createViewGuard() {
   let latest = 0;
   let controller = null;
   return {
+    // The view being shown now, for work that should be dropped if the viewer moves on but replaces nothing itself.
+    current() {
+      const mine = latest;
+      return { isCurrent: () => mine === latest };
+    },
     begin() {
       controller?.abort();
       controller = new AbortController();

@@ -1,0 +1,2 @@
+# GitHub fills in the commit and tags when it makes a source archive (see version.js).
+build-version.txt export-subst

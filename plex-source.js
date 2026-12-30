@@ -57,16 +57,22 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     };
   }
 
+  let thresholdRead = false;
   // The Plex server this install belongs to. The played threshold is read whenever the
   // owner's token is at hand.
+  const linkCollection = store.collection('plex-link');
+  const useThreshold = (percent, serverId) => localProgress.setFinishedThreshold(Number(percent) / 100, serverId);
   const ownerLink = createOwnerLink({
-    env, clientId: CLIENT_ID, productName: PRODUCT_NAME, collection: store.collection('plex-link'),
+    env, clientId: CLIENT_ID, productName: PRODUCT_NAME, collection: linkCollection,
     onLinked: async (linked) => {
       console.log(`Using Plex server at ${linked.url}`);
       // Identifies this install's server by machineIdentifier, not connection URI,
       // so the same server's data stays in one bucket regardless of which URI a
       // session happens to resolve to.
       localProgress.bindLegacyServer(linked.machineIdentifier, store);
+      // The played threshold as it was last read: sessions outlive a restart, so the owner may not sign in for weeks.
+      const saved = await linkCollection.get('played-threshold').catch(() => null);
+      if (!thresholdRead && saved?.machineIdentifier === linked.machineIdentifier && saved.percent > 0 && saved.percent <= 100) useThreshold(saved.percent, linked.machineIdentifier);
     },
     // Use the server's played threshold; 90% until it has been read.
     onOwnerToken: async (linked, token) => {
@@ -75,14 +81,16 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
         const prefsRes = await fetch(`${linked.url}/:/prefs`, { headers: { Accept: 'application/json', 'X-Plex-Token': token }, signal: AbortSignal.timeout(10000), redirect: 'error' });
         const prefsData = await prefsRes.json();
         const pref = (prefsData.MediaContainer.Setting || []).find((setting) => setting.id === 'LibraryVideoPlayedThreshold');
-        if (pref?.value != null) localProgress.setFinishedThreshold(Number(pref.value) / 100, linked.machineIdentifier);
+        if (pref?.value != null) {
+          useThreshold(pref.value, linked.machineIdentifier);
+          await linkCollection.set('played-threshold', { machineIdentifier: linked.machineIdentifier, percent: Number(pref.value) });
+        }
         thresholdRead = true;
       } catch (err) {
         console.warn(`Couldn't read LibraryVideoPlayedThreshold from Plex; using 90% default: ${safeError(err)}`);
       }
     },
   });
-  let thresholdRead = false;
   const owner = ownerLink.owner;
   // With a plugin choosing each viewer's server there is no server of this install's own.
   if (PLUGIN_CHOOSES_SERVER) {
@@ -116,18 +124,23 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     return identity?.confirmedEmail === adminEmail ? { id: `plex:${identity.id}`, name: identity.username || `Plex account ${identity.id}` } : null;
   };
 
-  // Use the session’s profile token, with a configured-token fallback when auth is disabled.
+  // The session’s profile token.
   function tokenForRequest(req) {
     const token = req && plexAuth.getSessionPlexToken(req);
-    if (req && config.auth.enabled && !token) throw new Error('Not authenticated');
     if (!token) throw new Error('Not authenticated');
     return token;
   }
 
   // Mirrors tokenForRequest -- which Plex server this request's token is
   // valid against, defaulting to the owner's server.
+  // (A plugin that lets viewers use servers of their own may refuse an address, at sign-in and ever after.)
+  const addressPlugin = firstPluginWith(plugins, 'acceptsServerUrl');
   function urlForRequest(req) {
-    return (req && plexAuth.getSessionPlexUrl(req)) || owner.url;
+    const own = req && plexAuth.getSessionPlexUrl(req);
+    if (own && addressPlugin && !addressPlugin.acceptsServerUrl(own)) {
+      throw Object.assign(new Error('Plex server address refused'), { serverGone: true, userMessage: 'Your Plex server’s address can’t be used from here. Sign in again.' });
+    }
+    return own || owner.url;
   }
 
   // Create lightweight library clients per request; session probes are cached separately.
@@ -186,7 +199,6 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     return sessionProbesByToken.get(key);
   }
 
-  // Never expose the configured installation token to anonymous/auth-disabled clients.
   function directTokenForRequest(req) {
     return directPlexOrigin(plexAuth.getSessionPlexUrl(req) || owner.url)
       ? plexAuth.getSessionPlexToken(req) || '' : '';
@@ -205,6 +217,16 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     } catch {
       console.error('Failed to stop Plex transcode session');
     }
+  }
+
+  // Plex ends a transcode nobody has asked anything of for about three minutes, which a paused film soon reaches. Its
+  // own apps ping it meanwhile. Nothing is read from the answer: a session that has ended is found out by its segments.
+  async function pingTranscode({ sessionId, token, plexUrl = owner.url, kind = 'video' }) {
+    if (!sessionId) return;
+    const res = await fetch(`${plexUrl}/${kind === 'music' ? 'music' : 'video'}/:/transcode/universal/ping?${new URLSearchParams({ session: sessionId })}`, {
+      headers: plexHeaders(token), redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    await res.body?.cancel();
   }
 
   // The client picks a starting tier and can step down if playback struggles.
@@ -406,12 +428,23 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     }
   }
 
+  // Tells Plex something it is meant to keep. An answer that is not "ok" means it was not kept.
+  async function tellPlex(req, path) {
+    const res = await fetch(`${urlForRequest(req)}${path}`, { headers: plexHeaders(tokenForRequest(req)), signal: AbortSignal.timeout(5000), redirect: 'error' });
+    await res.body?.cancel();
+    if (!res.ok) throw Object.assign(new Error(`Plex API ${res.status}`), { status: res.status });
+  }
+
+  // Next-up for a profile needs its account on the server, which takes plex.tv and the server's account list. Without
+  // them (plex.tv is down, or the server is someone else's) everything else still works.
+  const accountIdIfKnown = req => accountIdForRequest(req).catch(() => null);
+
   async function scrobbleToPlex(req, ratingKey, action) {
     const params = new URLSearchParams({
       key: ratingKey,
       identifier: 'com.plexapp.plugins.library',
     });
-    await fetch(`${urlForRequest(req)}/:/${action}?${params}`, { headers: plexHeaders(tokenForRequest(req)), signal: AbortSignal.timeout(5000), redirect: 'error' });
+    await tellPlex(req, `/:/${action}?${params}`);
   }
 
   // Tells Plex this viewer is playing, so the stream shows under Now Playing on its dashboard.
@@ -455,9 +488,10 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     await reportTimeline(req, { itemId, timeMs, state, durationMs });
     if (finished) {
       if (alreadyScrobbled(req, itemId)) return;
-      await scrobbleToPlex(req, itemId, 'scrobble');
+      // Remembered first: another report can arrive while Plex is being told.
       rememberScrobbled(req, itemId);
-      const accountId = await accountIdForRequest(req);
+      try { await scrobbleToPlex(req, itemId, 'scrobble'); } catch (error) { scrobbled.delete(scrobbleKey(req, itemId)); throw error; }
+      const accountId = await accountIdIfKnown(req);
       if (accountId) await recordFinishedEpisodeIfApplicable(accountId, itemId, tokenForRequest(req), urlForRequest(req), serverIdForRequest(req));
       return;
     }
@@ -467,17 +501,19 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
       time: String(Math.floor(timeMs)),
       state: state === 'stopped' || state === 'paused' ? state : 'playing',
     });
-    await fetch(`${urlForRequest(req)}/:/progress?${params}`, { headers: plexHeaders(tokenForRequest(req)), signal: AbortSignal.timeout(5000), redirect: 'error' });
+    await tellPlex(req, `/:/progress?${params}`);
   }
 
   async function markWatched(req, itemId) {
-    const accountId = await accountIdForRequest(req);
-    if (accountId) await recordFinishedEpisodeIfApplicable(accountId, itemId, tokenForRequest(req), urlForRequest(req), serverIdForRequest(req));
     await scrobbleToPlex(req, itemId, 'scrobble');
+    const accountId = await accountIdIfKnown(req);
+    if (accountId) await recordFinishedEpisodeIfApplicable(accountId, itemId, tokenForRequest(req), urlForRequest(req), serverIdForRequest(req));
   }
 
   async function markUnwatched(req, itemId) {
-    const accountId = await accountIdForRequest(req);
+    scrobbled.delete(scrobbleKey(req, itemId));
+    await scrobbleToPlex(req, itemId, 'unscrobble');
+    const accountId = await accountIdIfKnown(req);
     if (accountId) {
       try {
         const details = await libraryForRequest(req).itemDetails(itemId);
@@ -486,24 +522,26 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
         // Item lookup failed -- skip silently, same as other best-effort spots.
       }
     }
-    scrobbled.delete(scrobbleKey(req, itemId));
-    await scrobbleToPlex(req, itemId, 'unscrobble');
   }
 
   // Combine profile-scoped section hubs with history-derived next-up items.
   async function continueWatching(req) {
     const url = urlForRequest(req);
-    const accountId = await accountIdForRequest(req);
+    const accountId = await accountIdIfKnown(req);
     const hubItems = await libraryForRequest(req).hubContinueWatching();
     // Without a mapped account, return the profile-token-scoped hub unchanged.
     if (!accountId) return hubItems;
 
     const hubKeys = new Set(hubItems.map((i) => i.ratingKey));
-    const personalizedEpisodes = await adminLibraryFor(req, url).continueWatchingForAccount(accountId, {
-      localFinished: await localProgress.finishedEpisodesForAccount(accountId, serverIdForRequest(req)),
-    });
-    const upNext = await authorizedNextUp(personalizedEpisodes, libraryForRequest(req), hubKeys);
-    return [...hubItems, ...upNext];
+    try {
+      const personalizedEpisodes = await adminLibraryFor(req, url).continueWatchingForAccount(accountId, {
+        localFinished: await localProgress.finishedEpisodesForAccount(accountId, serverIdForRequest(req)),
+      });
+      const upNext = await authorizedNextUp(personalizedEpisodes, libraryForRequest(req), hubKeys);
+      return [...hubItems, ...upNext];
+    } catch {
+      return hubItems; // the history could not be read; what is part-watched still can be
+    }
   }
 
   async function sendThumbnail(req, res) {
@@ -735,7 +773,10 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
         res.set('Content-Type', avatar.type);
         res.set('Cache-Control', 'private, max-age=3600');
         res.send(avatar.body);
-      } catch { res.status(502).end(); }
+      } catch (error) {
+        console.warn(`[upstream] avatar server=plex reason=${error?.cause?.code || (error?.name === 'Error' || error?.name === 'TypeError' ? error.message : error?.name)}`);
+        res.status(502).end();
+      }
     });
   }
 
@@ -809,6 +850,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
       start: startStream,
       proxy: proxyMedia,
       stop: stopTranscode,
+      keepAlive: pingTranscode,
       // Whether the browser could fetch media straight from this server.
       directCapable: req => !!directPlexOrigin(plexAuth.getSessionPlexUrl(req) || owner.url),
       // Whether a stream can be asked to start part-way (?offset=), and how long the video is, for a player that
