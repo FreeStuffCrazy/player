@@ -465,3 +465,69 @@ test('skipping to the track opened ahead plays it from its start and lets go of 
   assert.equal(next.input.disposed, undefined, 'the track now playing is kept');
   assert.equal(await p.adoptPrepared(), false, 'nothing left to adopt');
 });
+
+test('in the background playback still ends, resumes and moves on, and nothing is drawn', () => {
+  const stale = frame(0);
+  const p = player([stale]);
+  const events = [];
+  Object.assign(p, {
+    wantsPlayback: true, state: 'playing', seeking: false, videoEnded: false, audioEnded: true, lastStatsAt: -1000,
+    clock: { currentTime: 5, stop() {}, start() {}, useWallClock() { events.push('wall'); }, takeCrossing: () => { events.push('crossing'); return true; } },
+    audioRing: { availableFrames: 0, setRunning() {}, needsBuffering: false }, chained: {}, commitChained() { events.push('commit'); this.chained = null; },
+    onStateChange: state => events.push(state), onStats: () => events.push('stats'), audioDiagnostics: () => ({}),
+  });
+  Object.defineProperty(p, 'audioSeconds', { value: 0 });
+  p.advance(0, { hidden: true });
+  assert.equal(stale.draws, 0);
+  assert.equal(stale.closed, 1);
+  // The crossing is taken before the clock forgets it, and few frames waiting does not stop the sound.
+  assert.deepEqual(events, ['crossing', 'commit', 'wall', 'stats']);
+  p.videoEnded = true;
+  p.advance(1000, { hidden: true });
+  assert.ok(events.includes('ended'));
+  // Showing again, video that is not there yet is waited for.
+  Object.assign(p, { state: 'playing', wantsPlayback: true, videoEnded: false });
+  p.advance(2000);
+  assert.equal(p.state, 'buffering');
+  p.advance(3000, { hidden: true });
+  assert.equal(p.state, 'playing');
+});
+
+test('loading another track clears a seek it overtook', async () => {
+  const p = player([]);
+  Object.assign(p, { generation: 1, seeking: true, state: 'paused', clock: { stop() {}, clearChain() {} }, onStateChange() {} });
+  await assert.rejects(p.load('http://127.0.0.1:1/none', { direct: true }));
+  assert.equal(p.seeking, false);
+});
+
+test('two gapless tracks that both finished while hidden: the second is known to be the one that ended', () => {
+  const clock = new PresentationClock();
+  clock.useAudioRing({ consumedFrames: 0 }, 10);
+  clock.reset(0);
+  clock.chainAt(50);
+  clock.audioRing.consumedFrames = 90;
+  assert.equal(clock.takeCrossing(), true);
+  clock.useWallClock();
+  assert.equal(clock.currentTime, 4);
+});
+
+test('a stream the media server ended stops the player at once, saying whether it was meant to play', () => {
+  let disposed = 0;
+  const gone = ({ state = 'playing', wanted = true, current = true } = {}) => {
+    const p = player([]);
+    const input = {};
+    const told = [];
+    p.prefetcher = { dispose: () => { disposed += 1; } };
+    Object.assign(p, { input: current ? input : {}, destroyed: false, state, wantsPlayback: wanted, audioRing: null, clock: { stop() {} }, onStateChange: (next, detail) => told.push([next, detail]) });
+    p.streamGone(input);
+    return told;
+  };
+  const [[state, detail]] = gone();
+  assert.equal(state, 'error');
+  assert.match(detail.error.message, /410/);
+  assert.equal(detail.wanted, true);
+  assert.equal(disposed, 1, 'nothing more is read ahead from it');
+  assert.equal(gone({ state: 'paused', wanted: false })[0][1].wanted, false);
+  assert.deepEqual(gone({ state: 'loading' }), [], 'the load fails by itself');
+  assert.deepEqual(gone({ current: false }), [], 'not for a stream that has been replaced');
+});

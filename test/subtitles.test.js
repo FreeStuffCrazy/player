@@ -47,11 +47,17 @@ test('tracks are ordered text first, full before forced, then by name, and cappe
 });
 
 test('only digits are track IDs', () => {
-  for (const good of ['0', '12', '999999']) assert.ok(TRACK_ID.test(good), good);
-  for (const bad of ['', '1a', '-1', '1.5', '1234567', '../1', '1\n', ' 1']) assert.ok(!TRACK_ID.test(bad), JSON.stringify(bad));
+  for (const good of ['0', '12', '999999', '1234567', '1234567890']) assert.ok(TRACK_ID.test(good), good);
+  for (const bad of ['', '1a', '-1', '1.5', '12345678901', '../1', '1\n', ' 1']) assert.ok(!TRACK_ID.test(bad), JSON.stringify(bad));
 });
 
 test('WebVTT cues without an hours field are kept', () => {
   assert.equal(toWebVtt('WEBVTT\n\n01:23.456 --> 01:25.000\nShort form\n\n00:00:02.000 --> 00:00:03.000\nLong form\n'),
     'WEBVTT\n\n00:01:23.456 --> 00:01:25.000\nShort form\n\n00:00:02.000 --> 00:00:03.000\nLong form\n');
+});
+
+test('positioning codes in SubRip text are not shown', () => {
+  const vtt = toWebVtt('1\n00:00:01,000 --> 00:00:02,000\n{\\an8}Hello {\\i1}there{\\i0}\n{not a code}\n\n2\n00:00:03,000 --> 00:00:04,000\n{\\an8}\n');
+  assert.match(vtt, /\nHello there\n\{not a code\}\n/);
+  assert.doesNotMatch(vtt, /an8|00:00:03/);
 });

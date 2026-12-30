@@ -14,6 +14,7 @@ function watchdog(recovery = false) {
   const reloads = [];
   const banners = [];
   const context = {
+    document: { hidden: false },
     performance: { now: () => now },
     isLive: false, syncLocked: false, downgrading: false, currentQuality: 'low',
     urlParams: new URLSearchParams(typeof recovery === 'string' ? recovery : recovery ? 'recovery=1' : ''),
@@ -34,6 +35,19 @@ test('startup buffering does not reload away the accumulating audio buffer', () 
   monitor.tick(30000, 'buffering');
   monitor.tick(60000, 'buffering');
   assert.equal(monitor.reloads.length, 0);
+});
+
+test('a hidden tab is not reloaded for a stall, and the wait begins afresh when it is looked at', () => {
+  const monitor = watchdog();
+  monitor.tick(0, 'playing', 1);
+  monitor.context.document.hidden = true;
+  monitor.tick(60000, 'buffering', 1);
+  assert.equal(monitor.reloads.length, 0);
+  monitor.context.document.hidden = false;
+  monitor.tick(61000, 'buffering', 1);
+  assert.equal(monitor.reloads.length, 0);
+  monitor.tick(90000, 'buffering', 1);
+  assert.equal(monitor.reloads.length, 1);
 });
 
 test('a later stall retries once at the lowest tier', () => {

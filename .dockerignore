@@ -4,7 +4,7 @@
 .local-finished.json
 .installation.json
 data
-.git
+# (.git is sent: the Dockerfile's first stage reads the version from it. It is not in the image.)
 .codex
 .agents
 node_modules

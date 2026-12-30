@@ -175,6 +175,8 @@ test('a screen that closes is gone in seconds, but one only changing page is not
   assert.deepEqual(positions.others('g1', REAR).map(s => s.id), [FRONT]);
   positions.record('g1', FRONT, { itemId: '42', timeMs: 5, state: 'stopped' });
   positions.leaving('g1', FRONT); // closed for good
+  for (let i = 0; i < 10; i++) { clock.at += 1000; positions.follow('g1', REAR); }
+  assert.ok(positions.follow('g1', REAR), 'its next page may be slow to load, and the link waits for it');
   for (let i = 0; i < 6; i++) { clock.at += 1000; positions.follow('g1', REAR); }
   assert.equal(positions.follow('g1', REAR), null, 'released, however it was playing');
   assert.deepEqual(positions.others('g1', REAR), []);

@@ -567,7 +567,8 @@
         document.documentElement.classList.add('music');
         const $ = (name) => document.getElementById(name);
         const sub = [track.artist, track.album].filter(Boolean).join(' · ');
-        showArt($('musicCoverImg'), track.thumbnail, track.album || track.title);
+        // (The module's showArt is not loaded yet; it takes over from here, with the tile for a missing picture.)
+        if (track.thumbnail) $('musicCoverImg').src = track.thumbnail;
         $('musicCoverTitle').textContent = track.title;
         $('musicCoverSub').textContent = sub;
         $('titleDisplay').textContent = track.artist ? `${track.artist} — ${track.title}` : track.title;
@@ -726,7 +727,7 @@
       // (a controlled screen is unlinked after a while without asking).
       const linkKeepAlive = embedded ? null : setInterval(() => { fetch('/api/library/peer-link', { cache: 'no-store' }).catch(() => {}); }, 3000);
       // Lyrics of the track playing (music): the sets it has, the one shown, its lines, and the line lit now.
-      const lyricState = { open: false, sets: [], index: 0, data: null, active: -1, els: [], loadedFor: null, userScrolledAt: 0 };
+      const lyricState = { open: false, sets: [], index: 0, data: null, active: -1, els: [], userScrolledAt: 0 };
       // randomUUID exists only on secure pages; getRandomValues works everywhere.
       const newPlaybackId = () => crypto.randomUUID?.()
         ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -737,6 +738,13 @@
       let directAttempt = false;
       let directCapablePromise = Promise.resolve(false);
       let vodLoading = true;
+      // Where to carry on from after a reload. Until the player has gotten to where it was asked to start, that is still
+      // the place to go to; after that it is wherever the player is, the very beginning included.
+      let placeReached = false;
+      const currentPlace = () => {
+        const at = player.clock.currentTime;
+        return (placeReached && Number.isFinite(at) ? at : at || Number(urlParams.get('resume'))) || 0;
+      };
       let waitingForServer = false;
       let playbackRegistered = false;
       function fallbackToProxy() {
@@ -744,7 +752,7 @@
         directAttempt = false;
         const target = new URL(location.href);
         target.searchParams.set('delivery', 'proxy');
-        target.searchParams.set('resume', String(player.clock.currentTime || Number(urlParams.get('resume')) || 0));
+        target.searchParams.set('resume', String(currentPlace()));
         target.searchParams.set('paused', player.state === 'paused' ? '1' : '0');
         location.replace(target.href);
       }
@@ -758,29 +766,59 @@
       // One reload at a time: two failures reported together must not start two streams, the second of which
       // replaces the first and gets the first one's page told its stream is gone.
       let reloadingPlayback = false;
-      async function reloadPlayback(quality, { recovery = false } = {}) {
+      async function reloadPlayback(quality, { recovery = false, wanted, at } = {}) {
         if (reloadingPlayback) return;
         reloadingPlayback = true;
         try {
           // Music is put back without leaving the page, so the queue, the screen and the sound's place stay as they are.
-          if (recovery && await recoverMusicInPlace()) return;
-          await reloadPlaybackOnce(quality, { recovery });
+          if (recovery && await recoverMusicInPlace({ wanted, at })) return;
+          await reloadPlaybackOnce(quality, { recovery, wanted, at });
         } finally { reloadingPlayback = false; }
+      }
+      // ---- Resting: a stream that ended while it was paused ----
+      // A paused page whose stream is gone is left alone until someone wants it again. Starting another at once kept a
+      // tab in the background going round for hours: the browser runs its timers once a minute there, too seldom for the
+      // server, which ended each new stream in turn. It is the stream that rests, so another one (the next track) does not.
+      let restingId = null;
+      const resting = () => restingId !== null && restingId === playbackId;
+      function restStream() {
+        restingId = playbackId;
+        hideBanner();
+      }
+      // Play and seek, wherever they are asked for (the buttons, media keys, the bar on the browse page, a linked
+      // screen), first get a resting page a new stream.
+      function wakeOnUse(target) {
+        const wake = (options) => {
+          restingId = null;
+          renderPlayPause('loading');
+          return reloadPlayback(currentQuality, { recovery: true, ...options });
+        };
+        const play = target.play.bind(target);
+        const seek = target.seek.bind(target);
+        target.play = () => (resting() ? wake({ wanted: true }) : play());
+        target.seek = (seconds) => (resting() ? wake({ wanted: false, at: Math.max(0, Number(seconds) || 0) }) : seek(seconds));
+      }
+      // Seek, then tell the server the new place. Nothing is told for a seek that woke a resting page (the page is being
+      // replaced, and still has the old place), nor in a state that is neither playing nor paused, such as after an error.
+      async function seekThenReport(seconds) {
+        const woke = resting();
+        await player.seek(seconds);
+        if (isLive || woke) return;
+        if (player.state === 'paused') reportProgress('paused');
+        else if (player.state === 'playing' || player.state === 'buffering') reportProgress('playing');
       }
       // A music stream that failed (the media server dropped its transcode session, a stall) is started again
       // where it was, in this page, in the same playing or paused state. A second failure soon after is not
       // handled quietly again: the page is reloaded as before and, if that fails too, the viewer is told.
       const QUIET_RECOVERY_GAP_MS = 60000;
       let lastQuietRecoveryAt = -Infinity;
-      async function recoverMusicInPlace() {
+      async function recoverMusicInPlace({ wanted = player.wantsPlayback || player.state === 'error' || player.state === 'buffering', at = Math.max(0, player.clock.currentTime || 0) } = {}) {
         if (!isMusic || isLive || !queueData || !itemKey || skipping || movingOn || directAttempt || leaving
           || selection.mode !== 'canvas' || typeof player?.load !== 'function') return false;
         if (performance.now() - lastQuietRecoveryAt < QUIET_RECOVERY_GAP_MS) return false;
         lastQuietRecoveryAt = performance.now();
         skipping = true;
         setHeartbeatsPaused(true);
-        const wanted = player.wantsPlayback || player.state === 'error' || player.state === 'buffering';
-        const at = Math.max(0, player.clock.currentTime || 0);
         try {
           // The server may be restarting; if it is not answering yet, the full reload below knows how to wait.
           if (await waitForServer({ cancelled: () => leaving, timeoutMs: 15000 }) !== 'up') return false;
@@ -803,14 +841,14 @@
           setHeartbeatsPaused(false);
         }
       }
-      async function reloadPlaybackOnce(quality, { recovery = false } = {}) {
+      async function reloadPlaybackOnce(quality, { recovery = false, wanted = player.state !== 'paused', at = currentPlace() } = {}) {
         const target = new URL(location.href);
         target.searchParams.set('quality', quality);
         // When it happened, so only a failure soon after this reload counts
         // as the retry failing (see recentlyRecovered).
         if (recovery) target.searchParams.set('recovery', String(Date.now()));
-        target.searchParams.set('resume', String(player.clock.currentTime || Number(urlParams.get('resume')) || 0));
-        target.searchParams.set('paused', player.state === 'paused' ? '1' : '0');
+        target.searchParams.set('resume', String(at));
+        target.searchParams.set('paused', wanted ? '0' : '1');
         // A weak connection can stay down for minutes, so keep waiting rather than
         // giving up. If the stream recovers on its own meanwhile, drop the banner
         // and keep playing instead of reloading a stream that works.
@@ -841,8 +879,9 @@
       // An error in the last stretch of an episode is not worth reloading for:
       // move on to the next one rather than leave the viewer stuck at the end.
       const NEAR_END_SECONDS = 30;
-      function recoverFromError() {
+      function recoverFromError({ paused = false, wanted } = {}) {
         if (leaving) return;
+        if (paused) return restStream();
         const remaining = player.duration - player.clock.currentTime;
         // (A screen that follows another goes to the next video when that one does, not on its own.)
         if (nextEpisode && !syncLocked && Number.isFinite(remaining) && remaining <= NEAR_END_SECONDS) {
@@ -856,7 +895,7 @@
           return;
         }
         showBanner('Reconnecting…', { persist: true });
-        reloadPlayback(currentQuality, { recovery: true });
+        reloadPlayback(currentQuality, { recovery: true, wanted });
       }
 
       const READ_AHEAD_SECONDS = { low: 60, medium: 30, high: 0 };
@@ -921,6 +960,9 @@
         if (downgrading || typeof stats.mediaTime !== 'number') return;
         const now = performance.now();
         if (stats.state === 'playing') playbackStarted = true;
+        // A tab in the background is not reloaded or stepped down: playback might not be able to start again there.
+        // The wait for a stall begins afresh when it is looked at.
+        if (document.hidden) { lastProgressAt = now; return; }
         // Building the initial audio cushion can take longer than the stall
         // timeout. Reloading here discards the buffer and starts a loop.
         if (stats.state === 'buffering' && !playbackStarted) { lastProgressAt = now; return; }
@@ -965,6 +1007,13 @@
         watchForStall(stats);
         if (isLive || downgrading || typeof stats.videoDropCount !== 'number') return;
         const now = performance.now();
+        // In the background frames are dropped on purpose, which says nothing about how the device is coping.
+        if (document.hidden) {
+          lastDropCount = stats.videoDropCount;
+          lastDropSampleAt = lastAudioHealthTick = now;
+          strugglingSince = null;
+          return;
+        }
         if (now - audioBufferWindowStart >= 30000) {
           audioBufferWindowStart = now;
           audioBufferingMs = 0;
@@ -1257,7 +1306,7 @@
       try {
         new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
-            if (!/\/proxy\/video\/.*\.(?:ts|m4s|mp4)$/.test(new URL(entry.name, location.href).pathname)) continue;
+            if (!/\/proxy\/(?:videos?|audio|music)\/.*\.(?:ts|m4s|mp4|aac)$/.test(new URL(entry.name, location.href).pathname)) continue;
             const fetchMs = Math.max(0, entry.responseEnd - entry.startTime);
             segmentNetwork.segmentCount += 1;
             segmentNetwork.segmentBytes += entry.encodedBodySize || 0;
@@ -1377,6 +1426,7 @@
       let mediaControls = null;
       const mediaActionCounts = {};
       const mediaActionLog = [];
+      let shownState = null; // the last state the player reported
       player = new PlayerClass({
         video,
         canvas,
@@ -1392,6 +1442,8 @@
           showBanner('Waking the media server…', { persist: true });
         },
         onStateChange: (state, detail) => {
+          const wasPaused = shownState === 'paused';
+          shownState = state;
           log(`state: ${state}${detail.error ? ' — playback error' : ''}`);
           if (detail.error) {
             playbackErrorText = `${detail.error.name}: ${detail.error.message}`.slice(0, 160);
@@ -1412,7 +1464,7 @@
           if (isLive && state === 'error') scheduleLiveReconnect();
           if (!isLive && state === 'ended' && !syncLocked) startNextCountdown();
           else if (state !== 'ended') leaveNextCountdown();
-          if (!isLive && state === 'error' && !vodLoading) recoverFromError();
+          if (!isLive && state === 'error' && !vodLoading) recoverFromError({ paused: wasPaused, wanted: detail.wanted });
           if (state === 'error' && lastCanvasStats) {
             lastCanvasStats = { ...lastCanvasStats, state };
             reportCanvasHealth();
@@ -1437,6 +1489,7 @@
           }
         },
       });
+      wakeOnUse(player);
       window.__player = player;
       player.setVolume?.(volume);
 
@@ -1454,8 +1507,8 @@
         actions: {
           play: () => { if (!syncLocked && !showingStillImage && !streamLimitHandled && !quotaExceededHandled) player.play(); },
           pause: () => { if (syncLocked) return; player.pause(); if (!isLive) reportProgress('paused'); },
-          seekBy: async (seconds) => { if (syncLocked) return; await player.seek(player.clock.currentTime + seconds); if (!isLive) reportProgress(player.state === 'paused' ? 'paused' : 'playing'); },
-          seekTo: async (seconds) => { if (syncLocked) return; await player.seek(seconds); if (!isLive) reportProgress(player.state === 'paused' ? 'paused' : 'playing'); },
+          seekBy: async (seconds) => { if (syncLocked) return; await seekThenReport(player.clock.currentTime + seconds); },
+          seekTo: async (seconds) => { if (syncLocked) return; await seekThenReport(seconds); },
           // Next and Previous mean tracks while music plays (see media-session.js).
           // Through the on-screen buttons, so a press on the wheel shows the same spinner (and is ignored while one is working).
           nextTrack: () => { if (!isMusic) return false; nextTrackBtn.click(); return true; },
@@ -2056,10 +2109,15 @@
       let lastPlanFailureAt = -Infinity;
       let trackDuration = 0;
       let heartbeatsPaused = false;
+      let heartbeatHolds = 0; // a skip can overtake the opening of the next track, and both hold the reports back
       // A report already on its way when a new stream starts reaches the server after that stream replaced the one it
       // names, and would be told the account is over its limit. Each change bumps this, so such an answer is ignored.
       let usageEpoch = 0;
-      function setHeartbeatsPaused(value) { heartbeatsPaused = value; usageEpoch += 1; }
+      function setHeartbeatsPaused(value) {
+        heartbeatHolds = Math.max(0, heartbeatHolds + (value ? 1 : -1));
+        heartbeatsPaused = heartbeatHolds > 0;
+        usageEpoch += 1;
+      }
       // Tell the server a stream we opened will not be played, so it does not count against the account.
       function releaseStream(id) {
         try { navigator.sendBeacon?.('/api/playback/usage', new Blob([JSON.stringify({ playbackId: id, state: 'stopped' })], { type: 'application/json' })); } catch { /* it expires */ }
@@ -2126,8 +2184,9 @@
       function followToTrack(plan) {
         const finished = { key: itemKey };
         // The track that was playing has played out (or been skipped past).
-        if (finished.key && trackDuration > 0) {
-          const ms = Math.round(trackDuration * 1000);
+        const length = plan.leftDuration ?? trackDuration;
+        if (finished.key && length > 0) {
+          const ms = Math.round(length * 1000);
           fetch('/api/library/progress', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
             body: JSON.stringify({ ratingKey: finished.key, timeMs: plan.leftAtMs ?? ms, state: 'stopped', durationMs: ms, device: deviceKind, music: true }),
@@ -2171,6 +2230,7 @@
         // from it is still playing: only a paused player stays paused on the next track.
         const wanted = player.wantsPlayback || player.state === 'ended';
         const leftAtMs = Math.round((player.clock?.currentTime || 0) * 1000);
+        const leftDuration = trackDuration; // while the next one loads, the player's own length is already that one's
         try {
           let plan = nextPlan?.ready && nextPlan.pos === pos && nextPlan.id === playbackId ? nextPlan : null;
           if (plan) {
@@ -2187,7 +2247,7 @@
             if (!item || item.type !== 'track') throw new Error('track details unavailable');
             plan.item = item;
           }
-          followToTrack({ ...plan, leftAtMs });
+          followToTrack({ ...plan, leftAtMs, leftDuration });
           if (wanted) await player.play();
           return true;
         } catch {
@@ -2200,7 +2260,7 @@
       }
       // Called with every report of the player's progress.
       function keepNextTrackReady(stats) {
-        if (!isMusic || isLive) return;
+        if (!isMusic || isLive || resting()) return;
         const length = player.duration;
         if (Number.isFinite(length) && length > 0) trackDuration = length;
         // Opened ahead but gone from the player (a seek dropped it): let go of it, and try again later.
@@ -2252,11 +2312,15 @@
         lyricState.index = index;
         lyricState.data = null;
         lyricsMessage('Loading lyrics…');
+        // Another track, or another of its sets, may have been turned to by the time the answer is here.
+        const wanted = () => lyricState.sets[lyricState.index] === set;
         try {
           const response = await fetch(`/api/library/lyric/${encodeURIComponent(itemKey)}/${encodeURIComponent(set.id)}`, { signal: AbortSignal.timeout(15000) });
           if (!response.ok) throw new Error('unavailable');
-          lyricState.data = await response.json();
-        } catch { lyricsMessage('Lyrics could not be loaded'); return; }
+          const data = await response.json();
+          if (!wanted()) return;
+          lyricState.data = data;
+        } catch { if (wanted()) lyricsMessage('Lyrics could not be loaded'); return; }
         renderLyrics();
       }
       function setLyricsOpen(open) {
@@ -2271,7 +2335,9 @@
           const response = await fetch(`/api/library/lyrics/${encodeURIComponent(trackId)}`, { signal: AbortSignal.timeout(8000) });
           if (!response.ok) return;
           // A set with times first: it can follow the song.
-          lyricState.sets = ((await response.json()).tracks || []).sort((a, b) => Number(b.timed) - Number(a.timed));
+          const sets = ((await response.json()).tracks || []).sort((a, b) => Number(b.timed) - Number(a.timed));
+          if (String(trackId) !== String(itemKey)) return; // the music has moved on to another track
+          lyricState.sets = sets;
         } catch { return; }
         if (!lyricState.sets.length) return;
         lyricsBtn.hidden = false;
@@ -2466,14 +2532,14 @@
             if (item.credits?.startMs > 0) creditsAt = item.credits.startMs / 1000;
             if (item.intro && item.intro.endMs > item.intro.startMs) introRange = { start: item.intro.startMs / 1000, end: item.intro.endMs / 1000 };
             videoTitle = item.showTitle
-              ? `${item.showTitle} — S${item.season}E${item.episode} ${item.title}`
+              ? `${item.showTitle} — ${[item.season != null ? `S${item.season}` : '', item.episode != null ? `E${item.episode}` : ''].join('')} ${item.title}`.replace(/ {2,}/g, ' ')
               : item.title;
             titleDisplayEl.textContent = videoTitle;
             if (queueData && urlParams.has('videoQueue')) startVideoQueue();
             mediaControls.setMetadata({
               title: item.title,
               artist: item.showTitle || (item.year ? String(item.year) : ''),
-              album: item.showTitle ? `Season ${item.season} · Episode ${item.episode}` : '',
+              album: item.showTitle ? [item.season != null && `Season ${item.season}`, item.episode != null && `Episode ${item.episode}`].filter(Boolean).join(' · ') : '',
               artwork: item.thumbnail ? [{ src: item.thumbnail, sizes: '390x585', type: 'image/jpeg' }] : [],
             });
           })
@@ -2540,6 +2606,7 @@
         // /api/start registers this playback ID; a report before then looks
         // like an expired session and would tear down a stream about to begin.
         if(!playbackRegistered)return;
+        if(resting() && !beacon)return; // its stream is gone, and nobody is asking for another
         if(usageInFlight && !beacon){queuedPlaybackState=state;return;}
         const body=JSON.stringify(leave?{playbackId,state,leave:true}:{playbackId,state});
         const sentEpoch=usageEpoch;
@@ -2554,7 +2621,8 @@
             if(response.status===403 && data?.code==='QUOTA_EXCEEDED')handleQuotaExceeded(data.resetAt);
             if(response.status===409 && data?.code==='ACCOUNT_STREAM_LIMIT')handleStreamLimit();
             if(response.status===409 && data?.code==='PLAYBACK_EXPIRED'){
-              if(recentlyRecovered())showBanner('Playback session ended. Leave and reopen the player to retry.',{persist:true});
+              if(player.state==='paused')restStream();
+              else if(recentlyRecovered())showBanner('Playback session ended. Leave and reopen the player to retry.',{persist:true});
               else reloadPlayback(currentQuality,{recovery:true});
             }
           }).catch(()=>{}).finally(()=>{
@@ -2853,10 +2921,12 @@
         seekBar.max = String(Math.floor(player.duration));
       }
 
+      if (!(resumeSeconds > 0)) placeReached = true;
       if (resumeSeconds > 0 && !showingStillImage) {
         log(`resuming at ${fmtTime(resumeSeconds)}…`);
         // The Canvas player already loaded at the resume point; the standard player still needs the seek.
         if (Math.abs(player.clock.currentTime - resumeSeconds) > 0.5) await player.seek(resumeSeconds);
+        placeReached = true;
         // Music picks up where it was without saying so: a song is not something to "start from the
         // beginning" with a tap. (A music page has a queue in its address from the start, before the
         // track's details have told us it is a track.)
@@ -2923,7 +2993,8 @@
 
       playPauseBtn.addEventListener('click', () => {
         if (syncLocked || showingStillImage || streamLimitHandled) return;
-        if (player.state === 'playing') {
+        // (While it buffers it is still meant to be playing, so a press then is to pause.)
+        if (player.state === 'playing' || (player.state === 'buffering' && player.wantsPlayback !== false)) {
           player.pause();
           reportProgress('paused');
         } else {
@@ -2934,7 +3005,8 @@
       document.getElementById('markWatchedBtn').addEventListener('click', async () => {
         if (!itemKey) return;
         try {
-          await fetch(`/api/library/watched/${encodeURIComponent(itemKey)}`, { method: 'POST' });
+          const res = await fetch(`/api/library/watched/${encodeURIComponent(itemKey)}`, { method: 'POST' });
+          if (!res.ok) throw new Error('not saved');
         } catch {
           showBanner('Failed to mark as watched');
           return;
@@ -2945,7 +3017,8 @@
       document.getElementById('markUnwatchedBtn').addEventListener('click', async () => {
         if (!itemKey) return;
         try {
-          await fetch(`/api/library/unwatched/${encodeURIComponent(itemKey)}`, { method: 'POST' });
+          const res = await fetch(`/api/library/unwatched/${encodeURIComponent(itemKey)}`, { method: 'POST' });
+          if (!res.ok) throw new Error('not saved');
         } catch {
           showBanner('Failed to mark as unwatched');
           return;
@@ -2994,9 +3067,7 @@
       // is (see Sync) is not told a place from before the move.
       function seekAndReport(seconds) {
         if (syncLocked) return Promise.resolve();
-        return player.seek(seconds).then(() => {
-          if (!isLive && player.state !== 'ended') reportProgress(player.state === 'paused' ? 'paused' : 'playing');
-        });
+        return seekThenReport(seconds);
       }
       document.getElementById('back30').addEventListener('click', () => {
         seekAndReport(player.clock.currentTime - 30);
@@ -3004,8 +3075,15 @@
       document.getElementById('fwd30').addEventListener('click', () => {
         seekAndReport(player.clock.currentTime + 30);
       });
-      seekBar.addEventListener('mousedown', () => { userScrubbing = true; });
+      // While a finger or the mouse holds the thumb, the player leaves it alone. Letting go without having moved it
+      // sends no "change", so that ends it too, a moment later (the "change" of a real move comes first, and reads the bar).
+      let scrubEnd = null;
+      const scrubbing = () => { clearTimeout(scrubEnd); userScrubbing = true; };
+      const scrubbed = () => { clearTimeout(scrubEnd); scrubEnd = setTimeout(() => { userScrubbing = false; }, 200); };
+      for (const start of ['pointerdown', 'mousedown', 'touchstart', 'input']) seekBar.addEventListener(start, scrubbing, { passive: true });
+      for (const end of ['pointerup', 'mouseup', 'touchend', 'touchcancel', 'blur']) seekBar.addEventListener(end, scrubbed);
       seekBar.addEventListener('change', () => {
+        clearTimeout(scrubEnd);
         userScrubbing = false;
         seekAndReport(Number(seekBar.value));
       });

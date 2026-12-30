@@ -344,7 +344,7 @@ test('shuffle and repeat buttons sit in the music controls and act on the queue'
 test('music resumes without the blue "Resuming at" banner; video still shows it', () => {
   const page = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   const resume = page.slice(page.indexOf('if (resumeSeconds > 0 && !showingStillImage)'));
-  assert.match(resume.slice(0, 1200), /await player\.seek\(resumeSeconds\);\s+\/\/ Music picks up/, 'it still seeks to where it was');
+  assert.match(resume.slice(0, 1200), /await player\.seek\(resumeSeconds\);\s+placeReached = true;\s+\/\/ Music picks up/, 'it still seeks to where it was');
   assert.match(resume.slice(0, 1400), /if \(!isMusic && !urlParams\.has\('queue'\)\) \{\s+showBanner\(`Resuming at/, 'the banner is for video only');
 });
 
@@ -669,8 +669,8 @@ test('a refresh brings the music player back, on the same list and screen', () =
 
 test('music recovers from a failed stream in place, and falls back to a reload', () => {
   const canvas = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(canvas, /if \(recovery && await recoverMusicInPlace\(\)\) return;\n\s+await reloadPlaybackOnce\(quality, \{ recovery \}\);/);
-  const body = canvas.slice(canvas.indexOf('async function recoverMusicInPlace()'));
+  assert.match(canvas, /if \(recovery && await recoverMusicInPlace\(\{ wanted, at \}\)\) return;\n\s+await reloadPlaybackOnce\(quality, \{ recovery, wanted, at \}\);/);
+  const body = canvas.slice(canvas.indexOf('async function recoverMusicInPlace('));
   const recover = body.slice(0, body.indexOf('\n      }\n') + 9);
   assert.match(recover, /startTime: at/, 'the new stream starts where the old one stopped');
   assert.match(recover, /if \(wanted\) await player\.play\(\)/, 'it plays again only if it was playing');
@@ -783,7 +783,7 @@ test('the skip buttons show a spinner from the tap until the track has changed',
 
 test('a report sent just before a track change cannot raise the stream-limit message', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(html, /function setHeartbeatsPaused\(value\) \{ heartbeatsPaused = value; usageEpoch \+= 1; \}/);
+  assert.match(html, /function setHeartbeatsPaused\(value\) \{[^}]*usageEpoch \+= 1;\s+\}/);
   assert.match(html, /if\(sentEpoch!==usageEpoch \|\| heartbeatsPaused\)return;\n\s+if\(response\.status===403/);
   assert.doesNotMatch(html, /^\s+heartbeatsPaused = (true|false);/m, 'only the helper changes it');
 });
@@ -797,7 +797,7 @@ test('banners sit above the music screen and are solid', () => {
 
 test('two failures reported together reload the page once', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(html, /if \(reloadingPlayback\) return;\n\s+reloadingPlayback = true;\n\s+try \{[\s\S]*?await reloadPlaybackOnce\(quality, \{ recovery \}\);\n\s+\} finally \{ reloadingPlayback = false; \}/);
+  assert.match(html, /if \(reloadingPlayback\) return;\n\s+reloadingPlayback = true;\n\s+try \{[\s\S]*?await reloadPlaybackOnce\(quality, \{ recovery, wanted, at \}\);\n\s+\} finally \{ reloadingPlayback = false; \}/);
 });
 
 test('the Shuffle and Radio buttons really are hidden where the screen has no such action', () => {

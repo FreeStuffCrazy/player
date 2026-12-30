@@ -161,3 +161,46 @@ test('a stale or unknown playback cannot change what a stream is counted as', as
   time += 3000; await meter.tick();
   assert.deepEqual(recorded, ['video']);
 });
+
+test('a video played again from its end goes on being the same playback, within the stream limit', async () => {
+  const f = fixture(1000, 1);
+  await f.begin();
+  await f.meter.heartbeat('viewer', 'player', 'playing');
+  f.advance(5000);
+  await f.meter.heartbeat('viewer', 'player', 'stopped');
+  f.advance(10000);
+  assert.deepEqual(await f.meter.heartbeat('viewer', 'player', 'stopped'), { stale: true });
+  assert.equal((await f.meter.heartbeat('viewer', 'player', 'paused')).stale, undefined, 'what the page says first, while it buffers');
+  assert.equal((await f.meter.heartbeat('viewer', 'player', 'playing')).stale, undefined);
+  f.advance(5000);
+  await f.meter.tick();
+  assert.equal(f.used, 10, 'the time in between is not charged');
+  // Another screen took the account's one stream meanwhile.
+  await f.meter.heartbeat('viewer', 'player', 'stopped');
+  await f.meter.begin({ viewer: 'other', accountKey: 'account', playbackId: 'second' });
+  assert.deepEqual(await f.meter.heartbeat('viewer', 'player', 'playing'), { stale: true, replaced: true });
+});
+
+test('a heartbeat that arrives after its page was left does not start the clock again', async () => {
+  const f = fixture(1000);
+  await f.begin();
+  await f.meter.heartbeat('viewer', 'player', 'playing');
+  await f.meter.heartbeat('viewer', 'player', 'stopped', { leaving: true });
+  assert.deepEqual(await f.meter.heartbeat('viewer', 'player', 'playing'), { stale: true });
+  f.advance(5000);
+  await f.meter.tick();
+  assert.equal(f.used, 0);
+});
+
+test('viewers who have gone are not asked about every second', async () => {
+  let time = 0, asked = 0;
+  const meter = createWatchTimeMeter({ now: () => time, recordUsage: async () => {}, getQuotaStatus: async () => { asked++; return null; } });
+  await meter.begin({ viewer: 'v', accountKey: 'a', playbackId: 'p' });
+  await meter.heartbeat('v', 'p', 'stopped');
+  time += 60000; await meter.tick();
+  asked = 0;
+  await meter.tick(); await meter.tick();
+  assert.equal(asked, 0);
+  time += 2 * 3600000; await meter.tick();
+  assert.deepEqual(await meter.heartbeat('v', 'p', 'playing'), { stale: true, replaced: false }, 'and forgotten after a while');
+});

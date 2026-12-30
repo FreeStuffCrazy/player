@@ -98,3 +98,13 @@ test('an existing large log is rotated on the next write, not appended to foreve
   assert.ok(existsSync(path.join(dir, 'existing.1.log')));
   assert.ok(statSync(file).size < 300);
 });
+
+test('nothing a visitor sends as the quality can write a line of its own', async () => {
+  const file = path.join(dir, 'forged.log');
+  const log = accessLog(file, { production: false });
+  for (const quality of ['\n2026-01-01 1.2.3.4 GET /admin 200', ['low', 'x'], 'low']) hit(log, { url: '/api/start?x', query: { quality } });
+  await log.close();
+  const lines = readFileSync(file, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.deepEqual(lines.map(line => /quality=(\S+)/.exec(line)[1]), ['-', '-', 'low']);
+});

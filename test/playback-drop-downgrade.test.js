@@ -14,6 +14,7 @@ function health() {
   const downgrades = [];
   const context = {
     performance: { now: () => now },
+    document: { hidden: false },
     streamLimitHandled: false, isLive: false, downgrading: false, playbackStarted: true,
     watchForStall() {},
     downgradeQuality: () => { downgrades.push(now); return true; },
@@ -21,7 +22,7 @@ function health() {
   vm.runInNewContext(`${html.slice(start, end)}; globalThis.check = watchPlaybackHealth;`, context);
   let drops = 0;
   // One second of playback: `dropped` frames dropped, `queue` decoded frames waiting.
-  return { downgrades, second({ dropped, queue, state = 'playing' }) {
+  return { downgrades, document: context.document, second({ dropped, queue, state = 'playing' }) {
     now += 1000;
     drops += dropped;
     context.check({ state, videoDropCount: drops, videoQueueLength: queue, audioAvailableSeconds: 10 });
@@ -55,4 +56,13 @@ test('a queue that recovers resets the struggle timer', () => {
 test('without a queue length in the report the old behavior holds', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   assert.match(html, /typeof stats\.videoQueueLength !== 'number' \|\| stats\.videoQueueLength < DECODER_BEHIND_QUEUE/);
+});
+
+test('frames dropped on purpose in the background do not lower the quality, then or on coming back', () => {
+  const run = health();
+  run.document.hidden = true;
+  for (let i = 0; i < 60; i++) run.second({ dropped: 30, queue: 0 });
+  run.document.hidden = false;
+  for (let i = 0; i < 60; i++) run.second({ dropped: 0, queue: 0 });
+  assert.deepEqual(run.downgrades, []);
 });

@@ -14,6 +14,7 @@ export default {
   publicPaths: ['/my-page'], // exact paths of the plugin's own routes that work signed out
   getFrontendAssets() { return { scripts: ['/my-tab.js'] }; },
   resolveServer(userToken, { serverId }) { /* override which Plex server a login lands on; serverId = one the viewer chose */ },
+  acceptsServerUrl(url) { /* with resolveServer: false refuses a server address a session carries, checked on every request */ },
   listServers(userToken) { /* { ok, servers: [{ id, name, owned, sharedBy, online, relayOnly }] }: offered when an account has several */ },
   getAccountKey(session) { /* group a person across devices/sessions */ },
   getStartQualityCap(req) { /* 'low' to start this client at the lowest quality, else null */ },
@@ -173,6 +174,10 @@ the pages read:
   is reported with a tap-to-retry message. Send the response yourself: a source in a
   plugin cannot count on a path to core's own helper (`media-server-wait.js`).
 - `stop(active)` ends the stream upstream, given the object you put in `state.active`.
+- `keepAlive(active)` (optional) tells the server the stream is still wanted. Core calls it about every 30 seconds
+  while the page is open, paused or playing, for a server that ends a stream it has not heard about for a while.
+  Its result is ignored. A stream that is no longer there should be answered with a 410 by `proxy`: the player
+  then starts a new one at the same place instead of asking again.
 - `directCapable(req)` and `mediaOrigin(req)` let the browser fetch media straight
   from the server when it can; return `false` and `''` to always go through the proxy.
 
@@ -222,4 +227,6 @@ the usual choice, since the address comes from a user). Optional: `maxBitrate(ur
 `displayAddress(url)` (what to type to sign in again) and `prompt` (`{ hint, label, placeholder }`
 for the question). A user's server is keyed by address as well as its ID, and never makes an
 admin. Without `EMBY_URL`, the plugin is what turns Emby on. Jellyfin has the same hook, named
-`jellyfinServers`.
+`jellyfinServers`, with two more optional functions for the server log: `route(url)` (one word for how
+the server is reached, logged as `via=`; `direct` without it) and `answeredBy(response)` (one word for
+what answered in the server's place, logged as `from=`, or `null` when the answer is the server's own).

@@ -108,6 +108,7 @@
     import { browseUrlFrom, browseUrlFor, carryBrowseView, readBrowseView, idFromKey } from "/browse-location.js";
     import { isResumable } from "/music-queue.js";
     import { fetchJson, errorDetails } from "/load-error.js";
+    import { showArt } from "/artwork.js";
     hydrateIcons();
     const fmtTime = (s) => {
       s = Math.max(0, Math.floor(s || 0));
@@ -130,7 +131,7 @@
       if (item.backdrop) {
         document.getElementById('backdrop').style.backgroundImage = `url(${item.backdrop})`;
       }
-      document.getElementById('posterImg').src = item.thumbnail || '';
+      showArt(document.getElementById('posterImg'), item.thumbnail, item.title);
 
       const isEpisode = item.type === 'episode';
       document.getElementById('title').textContent = isEpisode

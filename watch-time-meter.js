@@ -7,9 +7,11 @@ import { inSession } from './screen-id.js';
 // A new playback sends its first heartbeat only once the player has loaded,
 // which on a slow device (or a resume deep into a file) can take longer than
 // leaseMs. Until that first heartbeat it has startupMs before it can expire.
+const FORGET_MS=60*60000;
 export function createWatchTimeMeter({recordUsage,getQuotaStatus,getStreamLimit=()=>null,now=Date.now,leaseMs=25000,startupMs=90000,maximum=1000}) {
   const viewers=new Map();
   const liveUntil = entry => Math.max(entry.seenAt + leaseMs, entry.startupUntil || 0);
+  const over = entry => entry.exhausted || entry.expired;
   function otherActiveStreams(viewer, accountKey) {
     return [...viewers].filter(([owner, entry]) =>
       owner !== viewer && entry.accountKey === accountKey && entry.state !== 'stopped'
@@ -68,17 +70,28 @@ export function createWatchTimeMeter({recordUsage,getQuotaStatus,getStreamLimit=
     const entry=viewers.get(viewer);
     if(entry && entry.playbackId===playbackId)entry.kind=kind;
   }
-  async function heartbeat(viewer,playbackId,state) {
+  // leaving: the page is going away, so nothing more is to come from this playback.
+  async function heartbeat(viewer,playbackId,state,{leaving=false}={}) {
     const entry=viewers.get(viewer);
     if(!entry || entry.playbackId!==playbackId)return {stale:true,replaced:entry?.previousIds.includes(playbackId) ?? false};
-    if (entry.state === 'stopped' && !entry.exhausted) return { stale: true };
+    if (entry.state === 'stopped' && !entry.exhausted) {
+      // Played to the end and started again from there: the same playback goes on. (It says "paused" first, while
+      // it buffers. Not one whose page was left: a that arrives late must not start the clock again.)
+      if (state === 'stopped' || entry.left || entry.expired) return { stale: true };
+      const limit = await streamLimitFor(entry.accountKey);
+      if (viewers.get(viewer) !== entry) return { stale: true, replaced: true };
+      if (otherActiveStreams(viewer, entry.accountKey) >= limit) return { stale: true, replaced: true };
+      entry.state = 'paused'; entry.seenAt = now(); entry.chargedAt = now();
+    }
     const quota=await settle(entry);
     // From the first heartbeat on, the ordinary lease applies.
-    if(!entry.exhausted && !entry.expired) {entry.state=state;entry.seenAt=now();entry.chargedAt=now();entry.startupUntil=0;}
+    if(!entry.exhausted && !entry.expired) {entry.state=state;if(state==='stopped' && leaving)entry.left=true;entry.seenAt=now();entry.chargedAt=now();entry.startupUntil=0;}
     return {quota,exhausted:entry.exhausted,expired:entry.expired};
   }
   async function tick() {
-    await Promise.all([...viewers.values()].map(entry=>settle(entry)));
+    // One that has ended costs nothing more to follow, and after a while is not worth remembering.
+    for(const [viewer,entry] of viewers)if(over(entry) && now()-entry.seenAt>=FORGET_MS)viewers.delete(viewer);
+    await Promise.all([...viewers.values()].filter(entry=>!over(entry)).map(entry=>settle(entry)));
   }
   async function stop(viewer) {
     const entry=viewers.get(viewer);if(!entry)return;

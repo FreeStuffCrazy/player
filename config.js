@@ -9,7 +9,6 @@ const CONFIG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'con
 
 const DEFAULTS = {
   auth: {
-    enabled: true,
     requireServerAccess: true,
     sessionDays: 30,
     maxSessions: 1000,
@@ -32,14 +31,17 @@ function loadConfig() {
     if (err.code !== 'ENOENT') throw err;
     console.warn(`No config.json found at ${CONFIG_PATH} -- copy config.example.json and fill it in. Using defaults for now.`);
   }
+  // An older setting that never worked: without a sign-in there is nothing to reach the media server with.
+  const { enabled, ...auth } = fileConfig.auth ?? {};
+  if (enabled === false) console.warn('config.json: auth.enabled is no longer a setting, and signing in is always required. Remove it.');
   return {
-    auth: { ...DEFAULTS.auth, ...fileConfig.auth },
+    auth: { ...DEFAULTS.auth, ...auth },
     plex: { ...DEFAULTS.plex, ...fileConfig.plex },
   };
 }
 
 export const config = loadConfig();
-for (const key of ['enabled', 'requireServerAccess', 'secureCookies']) {
+for (const key of ['requireServerAccess', 'secureCookies']) {
   if (typeof config.auth[key] !== 'boolean') throw new Error(`Invalid auth.${key}`);
 }
 for (const [name, value, max] of [

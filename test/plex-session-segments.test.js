@@ -43,3 +43,34 @@ test('a segment that never appears while the session lives ends as a 404 when th
   assert.equal(result.expired, false);
   assert.equal(result.response.status, 404);
 });
+
+test('a segment may take longer to arrive than Plex had to answer, as long as it keeps coming', async (t) => {
+  t.after(() => { globalThis.fetch = realFetch; });
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  globalThis.fetch = async (_url, { signal }) => new Response(new ReadableStream({
+    async pull(controller) {
+      this.sent = (this.sent ?? 0) + 1;
+      await wait(60);
+      if (signal.aborted) return controller.error(signal.reason);
+      if (this.sent > 6) controller.close(); else controller.enqueue(new Uint8Array(10));
+    },
+  }), { headers: { 'Content-Type': 'video/mp2t' } });
+  const { response } = await fetchPlexSegment('http://plex/x.ts', options(async () => 'alive', { budgetMs: 100, stallMs: 1000 }));
+  assert.equal(response.headers.get('content-type'), 'video/mp2t');
+  assert.equal((await response.arrayBuffer()).byteLength, 60);
+});
+
+test('a segment that stops coming is given up, and Plex is let go', async (t) => {
+  t.after(() => { globalThis.fetch = realFetch; });
+  let cancelled = false;
+  globalThis.fetch = async () => new Response(new ReadableStream({ start: c => c.enqueue(new Uint8Array(1)), pull: () => new Promise(() => {}), cancel: () => { cancelled = true; } }));
+  const { response } = await fetchPlexSegment('http://plex/x.ts', options(async () => 'alive', { stallMs: 50 }));
+  await assert.rejects(response.arrayBuffer(), { name: 'TimeoutError' });
+  assert.equal(cancelled, true);
+});
+
+test('Plex not answering at all is still "slow"', async (t) => {
+  t.after(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = (_url, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  assert.equal((await fetchPlexSegment('http://plex/x.ts', options(async () => 'alive', { budgetMs: 50 }))).slow, true);
+});

@@ -83,3 +83,10 @@ test('spans, a self-closing span and tags inside words still read as before', ()
     + '<Line><Span text="Self" startOffset="7000"/></Line><Line>plain <i>words</i></Line></Lyrics>');
   assert.deepEqual(result.lines, [{ startMs: 1000, text: 'Hello & world' }, { startMs: 7000, text: 'Self' }, { startMs: null, text: 'plain words' }]);
 });
+
+test('a line without a time in the middle does not hold up the ones after it', () => {
+  const lines = [0, 1000, null, 3000, 4000].map(startMs => ({ startMs, text: 'x' }));
+  assert.equal(activeLine(lines, 5000), 4);
+  assert.equal(activeLine(lines, 2500), 1);
+  assert.equal(activeLine([{ startMs: null }], 5000), -1);
+});
