@@ -192,6 +192,17 @@ test('a heartbeat that arrives after its page was left does not start the clock 
   assert.equal(f.used, 0);
 });
 
+test('a page closed after its video ended has left, so a heartbeat arriving late does not revive it', async () => {
+  let time = 0;
+  const meter = createWatchTimeMeter({ now: () => time, recordUsage: async () => {}, getQuotaStatus: async () => ({ remainingSeconds: 1000 }) });
+  await meter.begin('viewer', 'account', 'player');
+  await meter.heartbeat('viewer', 'player', 'playing');
+  await meter.heartbeat('viewer', 'player', 'stopped');
+  await meter.heartbeat('viewer', 'player', 'stopped', { leaving: true });
+  assert.equal((await meter.heartbeat('viewer', 'player', 'playing')).stale, true);
+  assert.deepEqual(meter.activeStreams(), []);
+});
+
 test('viewers who have gone are not asked about every second', async () => {
   let time = 0, asked = 0;
   const meter = createWatchTimeMeter({ now: () => time, recordUsage: async () => {}, getQuotaStatus: async () => { asked++; return null; } });

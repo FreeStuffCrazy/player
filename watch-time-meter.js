@@ -77,6 +77,8 @@ export function createWatchTimeMeter({recordUsage,getQuotaStatus,getStreamLimit=
     if (entry.state === 'stopped' && !entry.exhausted) {
       // Played to the end and started again from there: the same playback goes on. (It says "paused" first, while
       // it buffers. Not one whose page was left: a that arrives late must not start the clock again.)
+      // Leaving is noted even so: the page stopped at its end, and then was closed.
+      if (state === 'stopped' && leaving) entry.left = true;
       if (state === 'stopped' || entry.left || entry.expired) return { stale: true };
       const limit = await streamLimitFor(entry.accountKey);
       if (viewers.get(viewer) !== entry) return { stale: true, replaced: true };
