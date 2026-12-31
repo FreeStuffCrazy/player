@@ -187,7 +187,7 @@ test('the browse page has a view switch and loads in pages, and has no filter bo
   assert.doesNotMatch(page, /gridFilter|Filter this screen/);
   assert.match(page, /import \{ filterItems \} from "\/browse-filter\.js"/, 'the search matches by words, in any order');
   assert.match(page, /view: currentView/, 'the view is kept in the address, the player link and the detail link');
-  assert.match(page, /start=\$\{items\.length\}&size=\$\{LIBRARY_PAGE\}/);
+  assert.match(page, /loadPages\(\(start, size\) => fetchJson\(`\$\{base\}&start=\$\{start\}&size=\$\{size\}`/, 'every kind of library, not only music');
   assert.match(page, /if \(item\.type === 'album' && onLibraryPage\) skippedSeasons = true/);
 });
 
@@ -318,7 +318,7 @@ test('loading is a centered spinner, not words; messages are still words', () =>
   assert.match(page, /role="status"|setAttribute\('role', 'status'\)/, 'announced to screen readers');
   assert.doesNotMatch(page, /loadingEl\.textContent = [`'](?:Loading|Searching)/, 'no loading words');
   assert.doesNotMatch(page, /Loading \$\{/, 'nor "Loading <name>…"');
-  assert.match(page, /showMessage\(`Failed to load: \$\{err\.message\}`\)/, 'a failure still says so');
+  assert.match(page, /message\.textContent = `Failed to load: \$\{err\.message\}`/, 'a failure still says so');
   assert.match(page, /showMessage\('This playlist is empty'\)/);
   assert.match(page, /@media \(prefers-reduced-motion: reduce\)/);
 });
@@ -344,7 +344,7 @@ test('shuffle and repeat buttons sit in the music controls and act on the queue'
 test('music resumes without the blue "Resuming at" banner; video still shows it', () => {
   const page = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   const resume = page.slice(page.indexOf('if (resumeSeconds > 0 && !showingStillImage)'));
-  assert.match(resume.slice(0, 1200), /await player\.seek\(resumeSeconds\);\s+\/\/ Music picks up/, 'it still seeks to where it was');
+  assert.match(resume.slice(0, 1200), /await player\.seek\(resumeSeconds\);\s+placeReached = true;\s+\/\/ Music picks up/, 'it still seeks to where it was');
   assert.match(resume.slice(0, 1400), /if \(!isMusic && !urlParams\.has\('queue'\)\) \{\s+showBanner\(`Resuming at/, 'the banner is for video only');
 });
 
@@ -669,8 +669,8 @@ test('a refresh brings the music player back, on the same list and screen', () =
 
 test('music recovers from a failed stream in place, and falls back to a reload', () => {
   const canvas = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(canvas, /if \(recovery && await recoverMusicInPlace\(\)\) return;\n\s+await reloadPlaybackOnce\(quality, \{ recovery \}\);/);
-  const body = canvas.slice(canvas.indexOf('async function recoverMusicInPlace()'));
+  assert.match(canvas, /if \(recovery && await recoverMusicInPlace\(\{ wanted, at \}\)\) return;\n\s+await reloadPlaybackOnce\(quality, \{ recovery, wanted, at \}\);/);
+  const body = canvas.slice(canvas.indexOf('async function recoverMusicInPlace('));
   const recover = body.slice(0, body.indexOf('\n      }\n') + 9);
   assert.match(recover, /startTime: at/, 'the new stream starts where the old one stopped');
   assert.match(recover, /if \(wanted\) await player\.play\(\)/, 'it plays again only if it was playing');
@@ -783,7 +783,7 @@ test('the skip buttons show a spinner from the tap until the track has changed',
 
 test('a report sent just before a track change cannot raise the stream-limit message', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(html, /function setHeartbeatsPaused\(value\) \{ heartbeatsPaused = value; usageEpoch \+= 1; \}/);
+  assert.match(html, /function setHeartbeatsPaused\(value\) \{[^}]*usageEpoch \+= 1;\s+\}/);
   assert.match(html, /if\(sentEpoch!==usageEpoch \|\| heartbeatsPaused\)return;\n\s+if\(response\.status===403/);
   assert.doesNotMatch(html, /^\s+heartbeatsPaused = (true|false);/m, 'only the helper changes it');
 });
@@ -797,7 +797,7 @@ test('banners sit above the music screen and are solid', () => {
 
 test('two failures reported together reload the page once', () => {
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
-  assert.match(html, /if \(reloadingPlayback\) return;\n\s+reloadingPlayback = true;\n\s+try \{[\s\S]*?await reloadPlaybackOnce\(quality, \{ recovery \}\);\n\s+\} finally \{ reloadingPlayback = false; \}/);
+  assert.match(html, /if \(reloadingPlayback\) return;\n\s+reloadingPlayback = true;\n\s+try \{[\s\S]*?await reloadPlaybackOnce\(quality, \{ recovery, wanted, at \}\);\n\s+\} finally \{ reloadingPlayback = false; \}/);
 });
 
 test('the Shuffle and Radio buttons really are hidden where the screen has no such action', () => {
@@ -837,4 +837,17 @@ test('the player opens each queue entry the way it is: a video as a film (taking
   assert.match(player, /\(leavesFrame \? window\.parent\.location : location\)\.replace\(target\)/);
   assert.match(player, /if \(!track \|\| track\.video\) return;/, 'a video is not opened ahead as music');
   assert.match(player, /if \(!track \|\| track\.video \|\| movingOn/, 'a video is not skipped to in the music page');
+});
+
+test('a library of films is asked for a page at a time, and a failure keeps Plex\'s status', async () => {
+  asked.length = 0;
+  answers['/library/sections/1/all'] = { MediaContainer: { totalSize: 2500, Metadata: [{ ratingKey: '1', type: 'movie', title: 'A Film' }] } };
+  const timeout = AbortSignal.timeout;
+  const waits = [];
+  AbortSignal.timeout = ms => { waits.push(ms); return timeout.call(AbortSignal, ms); };
+  const page = await library.libraryItems('1', { sort: 'titleSort', start: 1000, size: 1000 }).finally(() => { AbortSignal.timeout = timeout; });
+  assert.deepEqual(waits, [30000]);
+  assert.deepEqual(asked, ['/library/sections/1/all?sort=titleSort&X-Plex-Container-Start=1000&X-Plex-Container-Size=1000']);
+  assert.equal(page.total, 2500);
+  await assert.rejects(library.libraryItems('404', {}), (error) => error.status === 404);
 });

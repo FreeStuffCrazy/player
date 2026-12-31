@@ -1,6 +1,5 @@
 {
   "auth": {
-    "enabled": true,
     "requireServerAccess": true,
     "sessionDays": 30,
     "maxSessions": 1000

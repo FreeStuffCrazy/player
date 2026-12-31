@@ -14,7 +14,10 @@ import { adminSpec, adminConfigured } from './admin-auth.js';
 import { serverPrompt } from './jellyfin-source.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TRACK_ID } from './subtitles.js';
 import { askedAudioTrack, audioTracksOfSource } from './audio-tracks.js';
-import { isTimeout, sendMediaServerSlow } from './media-server-wait.js';
+import { screenFor } from './screen-id.js';
+import { fetchMedia } from './media-fetch.js';
+import { createBriefCache } from './brief-cache.js';
+import { LIBRARY_LIST_TIMEOUT_MS, isTimeout, sendMediaServerSlow } from './media-server-wait.js';
 
 const LOGIN_COOKIE_NAME = 'freeStuffCrazyPlayerEmbyLogin';
 const LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -416,6 +419,8 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
 
   // ---- Library ------------------------------------------------------------
 
+  // A library's list shows no summary or genres, which are most of the size of an item.
+  const LIST_FIELDS = 'ProductionYear,ChildCount,RecursiveItemCount';
   const ITEM_FIELDS = 'ProductionYear,Overview,Genres,ChildCount,RecursiveItemCount,ParentId,PrimaryImageAspectRatio';
 
   function thumbnailUrl(item, imageType, preset) {
@@ -485,7 +490,7 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
     return {
       ratingKey: String(item.Id),
       title: item.Name,
-      ...(MUSIC_TYPES.has(type) ? { sortTitle: item.SortName || item.Name } : {}),
+      ...(MUSIC_TYPES.has(type) ? { sortTitle: item.SortName || undefined } : {}),
       year: item.ProductionYear,
       type,
       thumbnail: thumbnailUrl(item, 'Primary', presetFor(type, 'poster')) || (type === 'album' ? artistArt(item, 'square') : null),
@@ -585,12 +590,14 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
     };
   }
 
+  const genreCache = createBriefCache({ ttlMs: 2 * 60 * 1000, maximum: 10 });
+
   // Which ids are music artists, so an artist is not looked up again each time its page is opened.
   const kindOfId = new Map();
 
   function library(req) {
     const credential = credentialFor(req);
-    const userItems = values => api(`/Users/${credential.userId}/Items?${query(values)}`, { credential });
+    const userItems = (values, options) => api(`/Users/${credential.userId}/Items?${query(values)}`, { credential, ...options });
     // Whether an id is a music artist (its children are albums) rather than a show.
     // (An id is only unique within its server, so the answer is kept per server.)
     const isArtist = async id => {
@@ -656,16 +663,18 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
     return {
       libraries: () => libraries(credential),
       async libraryItems(libraryId, { sort, view, start, size, genre } = {}) {
+        const patient = { timeoutMs: LIBRARY_LIST_TIMEOUT_MS };
         // A music library's genres, each opening the albums that have it.
         if (view === 'genres') {
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
-          const data = await api(`/MusicGenres?${query({ UserId: credential.userId, ParentId: libraryId, SortBy: 'SortName', SortOrder: 'Ascending', ...paging })}`, { credential });
-          return { total: data.TotalRecordCount, items: (data.Items || []).map(item => ({ ratingKey: String(item.Id), type: 'genre', title: item.Name, sortTitle: item.SortName || item.Name })) };
+          const data = await api(`/MusicGenres?${query({ UserId: credential.userId, ParentId: libraryId, SortBy: 'SortName', SortOrder: 'Ascending', ...paging })}`, { credential, ...patient });
+          return { total: data.TotalRecordCount, items: (data.Items || []).map(item => ({ ratingKey: String(item.Id), type: 'genre', title: item.Name, sortTitle: item.SortName || undefined })) };
         }
         // A genre's albums or tracks: whatever carries the genre, a track or its album (servers tag either), with the
         // tracks of the albums that have it and the albums of the tracks that have it.
         if (genre && (view === 'albums' || view === 'tracks')) {
-          const contents = await genreContents(libraryId, genre);
+          // Every page and both views come from one read of the genre, which can take dozens of requests.
+          const contents = await genreCache.get([accountKeyOf(credential), credential.userId, libraryId, genre].join('|'), () => genreContents(libraryId, genre));
           const list = view === 'albums' ? contents.albums : contents.tracks;
           const from = Number.isInteger(start) ? start : 0;
           return { total: list.length, items: list.slice(from, size ? from + size : undefined).map(mapListItem) };
@@ -675,11 +684,15 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
           const paging = { ...(Number.isInteger(start) ? { StartIndex: String(start) } : {}), ...(size ? { Limit: String(size) } : {}) };
           const order = { SortBy: MUSIC_ORDER[view], SortOrder: 'Ascending' };
           const data = view === 'artists'
-            ? await api(`/Artists/AlbumArtists?${query({ UserId: credential.userId, ParentId: libraryId, Fields: ITEM_FIELDS, ...order, ...paging })}`, { credential })
-            : await userItems({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', Fields: ITEM_FIELDS, ...order, ...paging });
+            ? await api(`/Artists/AlbumArtists?${query({ UserId: credential.userId, ParentId: libraryId, Fields: `${ITEM_FIELDS},SortName`, ...order, ...paging })}`, { credential, ...patient })
+            : await userItems({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: view === 'albums' ? 'MusicAlbum' : 'Audio', Fields: `${ITEM_FIELDS},SortName`, ...order, ...paging }, patient);
           return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
         }
-        const data = await userItems({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo', Fields: ITEM_FIELDS, ...sortParams(sort) });
+        // Films and shows, in pages. Titles that sort alike need a fixed order between them, or a page could repeat one and miss another.
+        const paging = size ? { StartIndex: String(Number.isInteger(start) ? start : 0), Limit: String(size) } : {};
+        const order = sortParams(sort);
+        if (size && order.SortBy !== 'DateCreated') order.SortBy += ',DateCreated';
+        const data = await userItems({ ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Video,MusicVideo', Fields: LIST_FIELDS, ...order, ...paging }, patient);
         return { total: data.TotalRecordCount, items: (data.Items || []).map(mapListItem) };
       },
       async recentlyAdded(libraryId) {
@@ -1008,8 +1021,8 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
 
   // Emby needs the play session ID on every progress report, but the page only sends the
   // item. Remember the session each viewer's stream for an item was started with.
-  const plays = new Map(); // one entry per viewer session, server, user and item
-  const playKey = (req, credential, itemId) => JSON.stringify([getSession(req)?.sessionId, accountKeyOf(credential), credential.userId, itemId]);
+  const plays = new Map(); // one entry per viewer session, screen, server, user and item
+  const playKey = (req, credential, itemId) => JSON.stringify([getSession(req)?.sessionId, screenFor(req), accountKeyOf(credential), credential.userId, itemId]);
   function rememberPlay(req, credential, itemId, play) {
     const key = playKey(req, credential, itemId);
     plays.delete(key);
@@ -1212,12 +1225,10 @@ export async function createEmbySource({ id = 'emby', config, plugins = [], stor
       params.set('DeviceId', credential.deviceId);
       const server = serverOf(credential);
       const upstreamUrl = `${server.url}/${path}?${params}`;
-      const upstream = await server.fetch(upstreamUrl, {
+      // The server answers once the segment is encoded; a seek can take a few seconds.
+      const upstream = await fetchMedia(upstreamUrl, {
         headers: headers({ deviceId: credential.deviceId, token: credential.accessToken }),
-        redirect: 'error',
-        // Emby answers once the segment is encoded; a seek can take a few seconds.
-        signal: AbortSignal.timeout(30000),
-      });
+      }, { answerMs: 30000, fetchImpl: server.fetch });
       const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
       if (!upstream.ok) { await upstream.body?.cancel(); return res.status(upstream.status).end(); }
       if (!/^(video\/|audio\/|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|octet-stream))/.test(contentType)) { await upstream.body?.cancel(); return res.status(502).end(); }

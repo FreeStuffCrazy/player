@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { readdirSync, readFileSync, createWriteStream, statSync, renameSync } from 'node:fs';
 import path from 'node:path';
+import { QUALITY_LEVELS } from './public/engine/quality-tiers.js';
 
 export function parseCookies(header = '') {
   const result = Object.create(null);
@@ -110,7 +111,9 @@ export function accessLog(logPath, { production = process.env.NODE_ENV === 'prod
       const ua = (req.get('user-agent') || '-').replace(/[\r\n]/g, ' ');
       // Only the quality tier name from the query string -- never the full
       // query, which can carry item keys and other request details.
-      const quality = urlPath === '/api/start' ? (req.query?.quality || 'high') : '-';
+      // (And only a name it could be: anything else could write lines of its own into this log.)
+      const asked = req.query?.quality || 'high';
+      const quality = urlPath === '/api/start' && QUALITY_LEVELS.includes(asked) ? asked : '-';
       // Outside production, which screen of a car sent it (a random per-tab ID, never a credential).
       const told = req.get('x-player-screen') || req.query?.screen;
       const screen = !production && typeof told === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(told) ? ` screen=${told.slice(0, 8)}` : '';
@@ -125,10 +128,16 @@ export function accessLog(logPath, { production = process.env.NODE_ENV === 'prod
   return middleware;
 }
 
+const SCREEN = /^[a-zA-Z0-9-]{8,64}$/;
+
 function scriptHashes(html) {
   const hashes = [];
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)) {
-    if (match[1].trim()) hashes.push(`'sha256-${crypto.createHash('sha256').update(match[1]).digest('base64')}'`);
+    if (match[1].trim()) {
+      // Browsers normalize inline-script line endings to LF before checking CSP hashes.
+      const script = match[1].replace(/\r\n?/g, '\n');
+      hashes.push(`'sha256-${crypto.createHash('sha256').update(script).digest('base64')}'`);
+    }
   }
   return hashes;
 }
@@ -188,8 +197,29 @@ export function securityHeaders(publicDir, { mediaOriginForRequest = () => '' } 
 
 // extraMutatingPaths is a live Set, not a snapshot -- a route registered
 // after this middleware (e.g. by a plugin) can still add to it.
-export function sameOriginRequests(origin, extraMutatingPaths = new Set()) {
+// sessionOf names the signed-in session of a request, for telling which screens are its own.
+export function sameOriginRequests(origin, extraMutatingPaths = new Set(), { sessionOf = () => null } = {}) {
+  // On plain HTTP (a player on the home network) a browser sends neither Origin nor Fetch Metadata with a GET. Our
+  // pages put their screen ID in a header, which another site's page cannot do without being asked first, and never is.
+  // Media players that load an address themselves have it in the address instead: a random ID no other site knows,
+  // which counts once this same session has sent it in the header.
+  const screens = new Map();
+  const ownScreen = req => {
+    const session = sessionOf(req);
+    const sent = req.get('x-player-screen');
+    if (typeof sent === 'string' && SCREEN.test(sent)) {
+      if (session) {
+        const key = `${session}#${sent}`;
+        screens.delete(key);
+        if (screens.size >= 5000) screens.delete(screens.keys().next().value);
+        screens.set(key, true);
+      }
+      return true;
+    }
+    return !!session && typeof req.query?.screen === 'string' && screens.has(`${session}#${req.query.screen}`);
+  };
   return (req, res, next) => {
+    const ours = ownScreen(req);
     // Express routes are case-insensitive and allow a trailing slash by default.
     // Match those semantics, including paths added by a plugin after startup.
     const canonical = path => path.toLowerCase().replace(/\/+$/, '') || '/';
@@ -204,7 +234,7 @@ export function sameOriginRequests(origin, extraMutatingPaths = new Set()) {
     // site, and a browser sends a SameSite=Lax cookie with a top-level navigation. A browser
     // that sends neither Origin nor Fetch Metadata gives no sign where the request came
     // from, so those routes need an explicit same-origin one.
-    if (statefulPath && req.get('origin') !== expected && req.get('sec-fetch-site') !== 'same-origin') return res.status(403).json({ error: 'Cross-origin request denied' });
+    if (statefulPath && req.get('origin') !== expected && req.get('sec-fetch-site') !== 'same-origin' && !(ours && !req.get('sec-fetch-site'))) return res.status(403).json({ error: 'Cross-origin request denied' });
     next();
   };
 }
@@ -226,11 +256,15 @@ export async function fetchAvatar(value, fetcher = fetch) {
       await response.body?.cancel();
       const location = response.headers.get('location');
       if (!location) throw new Error('Invalid avatar redirect');
-      url = avatarUrl(new URL(location, url));
+      const next = new URL(location, url);
+      // The host alone goes into the message, for the log: a path or query can name the account.
+      try { url = avatarUrl(next); } catch { throw new Error(`Avatar redirect refused: ${next.protocol}//${next.hostname.slice(0, 100)}`); }
       continue;
     }
     const type = response.headers.get('content-type')?.split(';')[0].trim();
-    if (!response.ok || !response.body || !['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'].includes(type)) throw new Error('Invalid avatar response');
+    if (!response.ok || !response.body || !['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'].includes(type)) {
+      throw new Error(`Invalid avatar response: status=${response.status} type=${String(type).slice(0, 60)} host=${url.hostname}`);
+    }
     const chunks = []; let length = 0;
     for await (const chunk of response.body) {
       length += chunk.length;
@@ -276,6 +310,7 @@ export async function readBodyText(response, maxBytes) {
 export function safeError(error) {
   const message = error?.message;
   return ['Incorrect PIN', 'Not authenticated', 'Sign-in session expired or invalid', 'Too many pending sign-ins', 'Playback capacity reached', 'Playback time limit reached', 'Too many active streams for this account',
-    'That server is not available to this account', 'That server is not reachable right now', 'None of your Plex servers are reachable right now'].includes(message)
+    'That server is not available to this account', 'That server is not reachable right now', 'None of your Plex servers are reachable right now',
+    'Plex could not confirm this account when you signed in. Sign out and sign in again, then try again.'].includes(message)
     ? message : 'Request failed; please try again';
 }

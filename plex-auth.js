@@ -241,8 +241,10 @@ export function createPlexAuth({ owner, clientId, productName, plugins = [], sto
     const resources = await res.json();
     // Owner-only: a shared/invited Plex account can appear in this same
     // resources list with access to the server, but only the account that
-    // owns the server may sign in.
-    return resources.find((r) => r.clientIdentifier === machineIdentifier && r.owned && (r.provides || '').includes('server')) || null;
+    // owns the server may sign in. Its other Home profiles do not own the
+    // server themselves; for them plex.tv marks it as their Home's (`home`),
+    // which it never does for someone the server is only shared with.
+    return resources.find((r) => r.clientIdentifier === machineIdentifier && (r.owned || r.home === true) && (r.provides || '').includes('server')) || null;
   }
 
   async function userHasServerAccess(userToken) {
@@ -502,7 +504,6 @@ export function createPlexAuth({ owner, clientId, productName, plugins = [], sto
   }
 
   function requireAuth(req, res, next) {
-    if (!config.auth.enabled) return next();
     if (PUBLIC_PATHS.has(req.path)) return next();
     const session = getSession(req);
     if (session) {

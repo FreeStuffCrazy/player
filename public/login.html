@@ -226,8 +226,13 @@
       statusEl.classList.toggle('error', isError);
     }
 
-    if (new URLSearchParams(location.search).get('unreachable')) {
-      setStatus('Your media server could not be reached. Check that it is running, then sign in again.', true);
+    const arrived = new URLSearchParams(location.search);
+    if (arrived.get('unreachable')) {
+      // The reference is the one in the player's log, for whoever is asked about a screenshot of this.
+      const ref = /^[0-9a-f]{6}$/.test(arrived.get('ref') || '') ? ` (Ref ${arrived.get('ref')})` : '';
+      setStatus(arrived.get('unreachable') === 'timeout'
+        ? `Your media server took too long to answer. It may be busy; try again in a moment.${ref}`
+        : `Your media server could not be reached. Check that it is running, then sign in again.${ref}`, true);
     }
 
     function resetToSignIn() {
@@ -338,12 +343,15 @@
     // send people here with ?jellyfinServer=<name>. It's only filled in, never
     // submitted: the person still sees which server they're signing in to.
     const suggestedServer = (new URLSearchParams(location.search).get('jellyfinServer') || '').trim().slice(0, 200);
+    // Each wait for approval has a number, so one that was given up while its request was on the way stops there.
+    let jellyfinWait = 0;
     function stopJellyfinPolling() {
+      jellyfinWait += 1;
       clearTimeout(jellyfinTimer);
       jellyfinTimer = null;
     }
 
-    async function pollJellyfin(attempt = 0) {
+    async function pollJellyfin(attempt = 0, wait = ++jellyfinWait) {
       // Quick Connect codes expire after a few minutes.
       if (attempt > 150) {
         resetToSignIn();
@@ -353,6 +361,7 @@
       try {
         const res = await fetch('/api/auth/jellyfin/poll');
         const data = await res.json();
+        if (wait !== jellyfinWait) return;
         if (!res.ok) { resetToSignIn(); setStatus(data.error || 'Sign-in failed; please retry', true); return; }
         if (data.authenticated) {
           setStatus('Signed in — loading…');
@@ -360,7 +369,8 @@
           return;
         }
       } catch { /* try again below */ }
-      jellyfinTimer = setTimeout(() => pollJellyfin(attempt + 1), 2000);
+      if (wait !== jellyfinWait) return;
+      jellyfinTimer = setTimeout(() => pollJellyfin(attempt + 1, wait), 2000);
     }
 
     // address: the user's own server when this install lets users bring one.
@@ -470,12 +480,14 @@
     document.querySelectorAll('.plexBack').forEach((button) => button.addEventListener('click', () => { resetToSignIn(); setStatus(''); }));
 
     let pollTimer = null;
+    let plexWait = 0; // as jellyfinWait above
     function stopPolling() {
+      plexWait += 1;
       clearTimeout(pollTimer);
       pollTimer = null;
     }
 
-    async function poll(pinId, attempt = 0) {
+    async function poll(pinId, attempt = 0, wait = ++plexWait) {
       // Plex PINs are normally good for ~15 minutes; give up well before
       // that so a stuck tab doesn't poll forever.
       if (attempt > 150) {
@@ -487,6 +499,7 @@
       try {
         const res = await fetch(`/api/auth/plex/poll?id=${encodeURIComponent(pinId)}`);
         const data = await res.json();
+        if (wait !== plexWait) return;
         if (!res.ok) {
           stopPolling(); resetToSignIn(); setStatus(data.error || 'Sign-in failed; please retry', true); return;
         }
@@ -517,9 +530,10 @@
           setStatus(data.error || 'Not authorized for this server.', true);
           return;
         }
-        pollTimer = setTimeout(() => poll(pinId, attempt + 1), 2000);
+        pollTimer = setTimeout(() => poll(pinId, attempt + 1, wait), 2000);
       } catch (err) {
-        pollTimer = setTimeout(() => poll(pinId, attempt + 1), 2000);
+        if (wait !== plexWait) return;
+        pollTimer = setTimeout(() => poll(pinId, attempt + 1, wait), 2000);
       }
     }
 

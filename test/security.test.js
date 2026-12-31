@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createLoginTransactions, parseCookies, rateLimit, readBodyText, sameOriginRequests, securityHeaders, avatarUrl, fetchAvatar, mediaProxyPath, safeError } from '../security.js';
 import { safeReturnPath } from '../public/safe-navigation.js';
 import { renderMetadata } from '../public/metadata.js';
@@ -60,7 +61,7 @@ test('cross-origin state changes are denied while Tesla document returns remain 
 
 function cspFor(reqPath) {
   const headers = {};
-  securityHeaders(new URL('../public', import.meta.url).pathname)(
+  securityHeaders(fileURLToPath(new URL('../public', import.meta.url)))(
     { secure: true, path: reqPath },
     { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } },
     () => {},
@@ -75,7 +76,10 @@ test('CSP permits exact app scripts, local canvas workers, and no inline event h
   assert.doesNotMatch(policy.split('script-src')[1].split(';')[0], /unsafe-inline/);
   const html = readFileSync(new URL('../public/canvas2.html', import.meta.url), 'utf8');
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    if (match[1].trim()) assert.ok(policy.includes(crypto.createHash('sha256').update(match[1]).digest('base64')));
+    if (match[1].trim()) {
+      const script = match[1].replace(/\r\n?/g, '\n');
+      assert.ok(policy.includes(crypto.createHash('sha256').update(script).digest('base64')));
+    }
   }
   assert.equal(headers['X-Frame-Options'], 'SAMEORIGIN', 'the browse page holds the music player in a frame');
   assert.match(policy, /frame-ancestors 'self'/);
@@ -86,6 +90,19 @@ test('CSP permits exact app scripts, local canvas workers, and no inline event h
   }
   assert.equal(cspFor('/api/library/libraries')['X-Frame-Options'], 'DENY');
   assert.ok(headers['Strict-Transport-Security']);
+});
+
+test('CSP inline-script hashes match browser-normalized line endings', () => {
+  const headers = {};
+  securityHeaders(fileURLToPath(new URL('../public', import.meta.url)))(
+    { secure: true, path: '/login' },
+    { set(key, value) { if (typeof key === 'object') Object.assign(headers, key); else headers[key] = value; } },
+    () => {},
+  );
+  const html = readFileSync(new URL('../public/login.html', import.meta.url), 'utf8');
+  const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].find(match => match[1].trim())[1];
+  const browserHash = crypto.createHash('sha256').update(script.replace(/\r\n?/g, '\n')).digest('base64');
+  assert.ok(headers['Content-Security-Policy'].includes(browserHash));
 });
 
 test('CSP script hashes are scoped to the page actually being served, re-read fresh each request', () => {
@@ -141,6 +158,9 @@ test('avatar proxy rejects non-HTTPS, arbitrary ports, paths and redirect destin
     calls++; return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/private' } });
   }));
   assert.equal(calls, 1);
+  // The log is told which host was refused, but not the path or query.
+  await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response(null, { status: 302, headers: { location: 'https://images.example/user/abc?token=x' } })),
+    { message: 'Avatar redirect refused: https://images.example' });
   await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response('<script>', { headers: { 'content-type': 'text/html' } })));
   await assert.rejects(fetchAvatar('https://plex.tv/users/1/avatar', async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1), { headers: { 'content-type': 'image/png' } })), /too large/);
 });
@@ -206,6 +226,23 @@ test('a stream that says it is in use is not cleaned up as idle', async () => {
   assert.deepEqual(stopped, ['live']);
 });
 
+test('a stream stopped for being idle is remembered until another is started', async () => {
+  let time = 0; const stopped = [];
+  const sessions = createPlaybackSessions({ idleMs: 100, now: () => time, stop: async active => stopped.push(active.sessionId) });
+  const start = (sessionId, playbackId) => sessions.run('one', state => { state.active = { sessionId }; state.playbackId = playbackId; });
+  await start('a', 'page-a');
+  assert.equal(sessions.streamOf('one', 'page-a').sessionId, 'a');
+  assert.equal(sessions.streamOf('one', 'page-b'), null);
+  time = 90; sessions.streamOf('one', 'page-a');
+  assert.equal(sessions.wentIdle('one', 'page-a'), false);
+  time = 101; await sessions.prune();
+  assert.deepEqual(stopped, ['a'], 'looking at a stream does not keep it');
+  assert.equal(sessions.wentIdle('one', 'page-a'), true);
+  assert.equal(sessions.wentIdle('one', 'page-b'), false);
+  await start('b', 'page-b');
+  assert.equal(sessions.wentIdle('one', 'page-a'), false);
+});
+
 test('upstream error diagnostics cannot expose tokens to clients', () => {
   assert.equal(safeError(new Error('https://plex.example?X-Plex-Token=secret')), 'Request failed; please try again');
   assert.equal(safeError(new Error('Incorrect PIN')), 'Incorrect PIN');
@@ -229,7 +266,7 @@ test('direct Plex manifests authenticate segments but retain controlled nested p
 });
 
 test('player CSP isolates tenant origins and forbids caching personalized pages', () => {
-  const middleware = securityHeaders(new URL('../public', import.meta.url).pathname, {
+  const middleware = securityHeaders(fileURLToPath(new URL('../public', import.meta.url)), {
     mediaOriginForRequest: req => req.plexOrigin,
   });
   function headersFor(plexOrigin, page = '/canvas2') {
@@ -339,4 +376,22 @@ test('an inline script whose end tag has spaces or attributes in it is still has
       assert.ok(headers['Content-Security-Policy'].includes(crypto.createHash('sha256').update(body).digest('base64')), `the script ended by ${JSON.stringify(end)} is allowed by its hash`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('on plain HTTP, where a browser says nothing about where a GET came from, our own pages still can', () => {
+  const guard = sameOriginRequests('', new Set(['/api/start']), { sessionOf: req => req.session });
+  const run = ({ session = 'ann', headers = {}, query = {}, path = '/api/start' }) => {
+    let status = 200;
+    guard({ method: 'GET', path, protocol: 'http', session, query, get: key => ({ host: '192.168.0.10:3000', ...headers })[key] }, { status(code) { status = code; return this; }, json() {} }, () => {});
+    return status;
+  };
+  const SCREEN = 'front-screen-0001';
+  assert.equal(run({ query: { screen: SCREEN } }), 403, 'an address alone could be a link on another site');
+  assert.equal(run({ headers: { 'x-player-screen': SCREEN } }), 200, 'another site cannot send this header');
+  assert.equal(run({ query: { screen: SCREEN } }), 200, 'a media player loading the address itself, once the page has been heard from');
+  assert.equal(run({ query: { screen: SCREEN }, session: 'bob' }), 403, 'only for the session whose screen it is');
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-site': 'cross-site' } }), 403);
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-site': 'none' } }), 403);
+  assert.equal(run({ query: { screen: SCREEN }, headers: { 'sec-fetch-mode': 'navigate' } }), 403);
+  assert.equal(run({ headers: { 'x-player-screen': SCREEN, origin: 'http://evil.example' } }), 403);
 });

@@ -24,6 +24,9 @@ const PRESENCE_FRESH_MS = 150000;
 // A page that is closing says so, but the next page of the same screen is a moment behind it: a screen that said it
 // was leaving is gone only if nothing more is heard from it for this long.
 const LEAVE_GRACE_MS = 5000;
+// One that controls others gets longer: its next page can take a while on a slow connection, and letting go of it ends
+// the link.
+const LEAVE_GRACE_LEADING_MS = 15000;
 
 export function createScreenPositions({ now = Date.now } = {}) {
   const groups = new Map(); // group -> Map(screen -> { itemId, timeMs, state, at })
@@ -116,7 +119,7 @@ export function createScreenPositions({ now = Date.now } = {}) {
   // A page is closing. The screen is gone in a few seconds unless another of its pages says it is open.
   function leaving(group, screen) {
     const entry = presence.get(group)?.get(screen);
-    if (entry) entry.at = Math.min(entry.at, now() - PRESENCE_FRESH_MS + LEAVE_GRACE_MS);
+    if (entry) entry.at = Math.min(entry.at, now() - PRESENCE_FRESH_MS + (followerCount(group, screen) ? LEAVE_GRACE_LEADING_MS : LEAVE_GRACE_MS));
   }
 
   // The group's other screens that are open, oldest first: { id, label, title, activity, state, link } where state

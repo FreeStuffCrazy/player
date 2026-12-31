@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { config } from './config.js';
 import { installationId, dataDir } from './private-storage.js';
 import { createRecentlyMarked } from './recently-marked.js';
@@ -11,7 +11,9 @@ import { applyTrustProxy } from './trust-proxy.js';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { AUTO_QUALITY_LEVELS, QUALITY_LEVELS, qualityTiers } from './public/engine/quality-tiers.js';
-import { MEDIA_SERVER_UNREACHABLE, isUnreachable } from './media-server-wait.js';
+import { logUpstreamFailure, sendUpstreamFailure } from './upstream-error.js';
+import { isTimeout, sendMediaServerSlow } from './media-server-wait.js';
+import { readVersion } from './version.js';
 import { pageLogoUrl, servePagesWithLogo } from './page-logo.js';
 import { createWatchTimeMeter } from './watch-time-meter.js';
 import { createPlaybackSessions } from './playback-sessions.js';
@@ -30,16 +32,13 @@ import { createScreenPositions } from './screen-positions.js';
 import { pipeUpstream as pipeUpstreamBody } from './pipe-upstream.js';
 import { watchLease } from './live-lease.js';
 
+// Read once at startup: an update restarts the server.
+const VERSION = readVersion();
 const ITEM_KEY = process.env.ITEM_KEY;
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const APP_ORIGIN = process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).origin : null;
 if (process.env.NODE_ENV === 'production' && (!APP_ORIGIN || !APP_ORIGIN.startsWith('https://'))) throw new Error('Production requires an HTTPS APP_ORIGIN');
-
-// The 502 for a failed media-server call; it says so when the server could not be reached at all.
-function sendUpstreamFailure(res, err) {
-  res.status(502).json({ error: safeError(err), ...(isUnreachable(err) ? { code: MEDIA_SERVER_UNREACHABLE } : {}) });
-}
 
 // Handle asynchronous errors on both streams so disconnects and upstream timeouts
 // do not terminate the process.
@@ -60,7 +59,6 @@ const store = await openStore({ plugins, dataDir });
 // Setup problems (no backend, a malformed JELLYFIN_URL) don't stop the server:
 // the login page shows them so whoever runs it knows what to fix.
 const { configured, problems: setupProblems, warnings: setupWarnings } = checkSourceConfig(process.env, plugins);
-if (!config.auth.enabled) console.warn('Setup: auth.enabled is false, so anyone who can reach this server can browse and play from the media server it is set up with. Only run it this way on a network you trust, or behind another sign-in.');
 for (const problem of setupProblems) console.error(`Setup: ${problem}`);
 for (const warning of setupWarnings) console.warn(`Setup: ${warning}`);
 // Plugins may watch (never change) two things: a viewer signing in, and watch
@@ -96,7 +94,7 @@ const playbackSessions = createPlaybackSessions({
   stop: active => (sources.get(active.source) || defaultSource).playback.stop(active),
 });
 // The signed-in session, however many screens it is playing on.
-const sessionIdFor = req => sessionSourceFor(req)?.auth.getSessionId(req) || (!config.auth.enabled ? 'local-auth-disabled' : null);
+const sessionIdFor = req => sessionSourceFor(req)?.auth.getSessionId(req) || null;
 // A playback belongs to a session and the screen playing it, so a Tesla's front and rear screens
 // (one browser profile, one session) don't replace each other's stream.
 const viewerFor = req => owner(sessionIdFor(req), screenFor(req));
@@ -158,7 +156,7 @@ app.use(async (req, res, next) => {
     next(error);
   }
 });
-app.use(securityHeaders(new URL('./public', import.meta.url).pathname, {
+app.use(securityHeaders(fileURLToPath(new URL('./public', import.meta.url)), {
   mediaOriginForRequest: req => sourceFor(req)?.playback.mediaOrigin(req) || '',
 }));
 app.use((req, res, next) => {
@@ -166,9 +164,13 @@ app.use((req, res, next) => {
   next();
 });
 const extraMutatingPaths = new Set(['/api/start', '/api/playback-speed']);
-app.use(sameOriginRequests(APP_ORIGIN, extraMutatingPaths));
+app.use(sameOriginRequests(APP_ORIGIN, extraMutatingPaths, { sessionOf: sessionIdFor }));
 app.use(express.json({ limit: '16kb' }));
-app.use('/api/auth', rateLimit({ maximum: 300, windowMs: 600000 }));
+// Waiting for a sign-in asks every two seconds for up to five minutes, and every page asks who is signed in; two people
+// behind one address doing that must not use up what the sign-in steps themselves are allowed.
+const authLimit = rateLimit({ maximum: 300, windowMs: 600000 });
+const authReadLimit = rateLimit({ maximum: 3000, windowMs: 600000 });
+app.use('/api/auth', (req, res, next) => (req.method === 'GET' && /^\/(?:me|[a-z]+\/(?:poll|avatar))\/?$/i.test(req.path) ? authReadLimit : authLimit)(req, res, next));
 // Every open page asks the link routes a few times a minute (a controlled screen about once a second), which must
 // not use up what thumbnails and browsing share: a household behind one address would be turned away, and a link
 // lost to the refusals.
@@ -203,15 +205,13 @@ if (!sourceList.length) {
   });
 }
 
-// Authenticate pages, API routes and static assets unless auth is explicitly
-// disabled. The signed-in source also renews its cookie here.
+// Authenticate pages, API routes and static assets. The signed-in source also renews its cookie here.
 app.use((req, res, next) => {
-  if (!config.auth.enabled) return next();
   const source = sessionSourceFor(req);
   // Someone still signed in who lands on the sign-in page (a bookmark, or a car's
   // browser reopening it after sleeping) goes on to where they were headed.
-  // (Not when the server could not be reached: sending them back there would only fail again.)
-  if (source && req.method === 'GET' && SIGN_IN_PAGES.has(req.path) && !req.query.unreachable) {
+  // (Not when the server could not be reached, or no longer takes this sign-in: sending them back would only fail again.)
+  if (source && req.method === 'GET' && SIGN_IN_PAGES.has(req.path) && !req.query.unreachable && !req.query.again) {
     return res.redirect(safeReturnPath(typeof req.query.return === 'string' ? req.query.return : null, 'http://player.invalid'));
   }
   if (source) return source.auth.requireAuth(req, res, next);
@@ -282,12 +282,12 @@ function publicQuota(quota) {
 
 // The ID a viewer can post publicly to be found by an administrator: a keyed
 // hash of the account key (see account-ids.js), so no real Plex or server
-// identifier is shown. Only readable plex:/jellyfin: keys get one, never the
+// identifier is shown. Only readable plex:/jellyfin:/emby: keys get one, never the
 // token-hash fallback.
 const installId = installationId();
 const publicAccountIds = createPublicAccountIds(installId);
 function shareableAccountId(key) {
-  return typeof key === 'string' && /^(plex|jellyfin):\S+$/.test(key) ? publicAccountIds.publicId(key) : null;
+  return typeof key === 'string' && /^(plex|jellyfin|emby):\S+$/.test(key) ? publicAccountIds.publicId(key) : null;
 }
 
 // Backs the "who's logged in" badge on browse.html. quota is null unless a plugin defines getQuotaStatus.
@@ -311,9 +311,9 @@ app.get('/api/auth/me', async (req, res) => {
   const stateAccount = source.auth.getSessionScopeKey?.(req) ?? await source.auth.getSessionAccountKey(req);
   const stateServer = source.auth.getSessionMachineIdentifier?.(req) || '';
   const stateScope = crypto.createHash('sha256').update(`${installId}:saved-state:${source.id}:${stateServer}:${stateAccount || ''}:${profile || ''}:${user.title || ''}`).digest('hex').slice(0, 32);
-  res.json({ ...user, ...(server ? { server } : {}), source: { id: source.id, type: source.type, name: source.name }, profiles: typeof source.auth.listHomeUsersForSession === 'function',
+  res.json({ ...user, version: VERSION, ...(server ? { server } : {}), source: { id: source.id, type: source.type, name: source.name }, profiles: typeof source.auth.listHomeUsersForSession === 'function',
     quota, playbackScope, stateScope, ...(shareableAccountId(accountKey) ? { accountId: shareableAccountId(accountKey) } : {}), accountStreamInUse: await watchTimeMeter.atStreamLimit(viewerFor(req), accountKey), adminAvailable: await admin.available(req) });
-  } catch (err) { sendUpstreamFailure(res, err); }
+  } catch (err) { sendUpstreamFailure(req, res, err, { type: sourceFor(req)?.type }); }
 });
 
 // Lets the client skip its "direct to the media server" playback attempt
@@ -435,6 +435,17 @@ const noteBeat = (playbackId, state = 'playing') => { if (playbackBeats.size >= 
 const LIVE_LEASE_MS = 120000;
 // How long a live start or release waits for the same viewer's operation in progress (a tune is given up on after about 35 seconds).
 const LIVE_WAIT_MS = 60000;
+
+// A paused page asks for no media, and a media server may end a stream it has not heard about for a few minutes. While
+// the page is still there (it goes on reporting), the source tells the media server so. Never waited for.
+const KEEP_ALIVE_EVERY_MS=25000;
+function keepStreamAlive(req,playbackId) {
+  const active=playbackSessions.streamOf(viewerFor(req),playbackId);
+  const {playback}=(active && sources.get(active.source)) || {};
+  if(!playback?.keepAlive || Date.now()-(active.keptAliveAt || 0)<KEEP_ALIVE_EVERY_MS)return;
+  active.keptAliveAt=Date.now();
+  Promise.resolve().then(()=>playback.keepAlive(active)).catch(()=>{});
+}
 app.post('/api/playback/usage',async(req,res)=>{
   const {playbackId,state}=req.body || {};
   if(typeof playbackId==='string' && state!=='stopped')noteBeat(playbackId,state);
@@ -446,11 +457,13 @@ app.post('/api/playback/usage',async(req,res)=>{
   // Only the stream this page started: a late beacon from a page that was reloaded, or moved on to the next episode,
   // must not end the stream that replaced it on the same screen.
   const stopLeft=async()=>{ if(leaving)try{await playbackSessions.stopPlayback(viewerFor(req),playbackId);}catch{ /* a start is in progress; it replaces the stream itself */ } };
+  // Paused so long that the stream was stopped for being idle: the page is told, and starts another when it is wanted.
+  const idledOut=()=>state==='paused' && playbackSessions.wentIdle(viewerFor(req),playbackId) && res.status(409).json({error:'Playback stopped after a long pause',code:'PLAYBACK_EXPIRED'});
   try {
     // Without a limit plugin nothing is metered, so beginWatchTime never
     // registered this playback; there is no session that could have expired.
-    if(!(await accountKeyForRequest(req))){await stopLeft();return res.json({ok:true,quota:null});}
-    const result=await watchTimeMeter.heartbeat(viewerFor(req),playbackId,state);
+    if(!(await accountKeyForRequest(req))){await stopLeft();if(idledOut())return;if(state!=='stopped')keepStreamAlive(req,playbackId);return res.json({ok:true,quota:null});}
+    const result=await watchTimeMeter.heartbeat(viewerFor(req),playbackId,state,{leaving});
     if(result.exhausted)return res.status(403).json({error:'Playback time limit reached',code:'QUOTA_EXCEEDED',resetAt:result.quota?.resetAt});
     if(result.expired){if(PLAYBACK_DIAGNOSTICS)console.warn('[playback-lease] expired',playbackId);return res.status(409).json({error:'Playback heartbeat expired',code:'PLAYBACK_EXPIRED'});}
     if(result.stale){
@@ -459,6 +472,8 @@ app.post('/api/playback/usage',async(req,res)=>{
       return res.status(409).json({error:'Playback session changed',code});
     }
     await stopLeft();
+    if(idledOut())return;
+    if(state!=='stopped')keepStreamAlive(req,playbackId);
     res.json({ok:true,quota:publicQuota(result.quota)});
   }catch{res.status(503).json({error:'Unable to update watch time'});}
 });
@@ -575,7 +590,20 @@ app.get('/api/start', async (req, res) => {
     if (PLAYBACK_DIAGNOSTICS) console.info('[start-timing]', JSON.stringify({ item: String(itemId), meterMs: Math.round(tMeter - t0), stopPreviousMs: Math.round(tStopped - tMeter), startMs: Math.round(performance.now() - tStopped) }));
     // The media server says whether this was music; its minutes are counted apart from video.
     if (kind === 'music') watchTimeMeter.setKind(viewerFor(req), String(req.query.playbackId || 'legacy'), 'music');
-  } catch (err) { res.status(err.code === 'RESPONSE_TOO_LARGE' ? 502 : err.code ? 403 : 503).json({ error: err.code === 'ACCOUNT_STREAM_LIMIT' ? 'Account stream limit reached' : safeError(err), code: err.code, resetAt: err.resetAt }); }
+  } catch (err) {
+    if (res.headersSent) return res.destroy();
+    // The player waits for a media server that is slow (a drive waking up) and asks again; a limit is final.
+    if (isTimeout(err)) return sendMediaServerSlow(res);
+    // A server that cannot be reached through this session again ends the session, as for the library.
+    if (err.serverGone && typeof err.userMessage === 'string') {
+      source.auth.clearSession(req, res);
+      return res.status(401).json({ error: err.userMessage.slice(0, 300), code: 'SERVER_GONE' });
+    }
+    const limited = ['QUOTA_EXCEEDED', 'ACCOUNT_STREAM_LIMIT'].includes(err.code);
+    const message = typeof err.userMessage === 'string' ? err.userMessage.slice(0, 300) : err.code === 'ACCOUNT_STREAM_LIMIT' ? 'Account stream limit reached' : safeError(err);
+    res.status(limited ? 403 : err.code === 'RESPONSE_TOO_LARGE' ? 502 : 503)
+      .json({ error: message, ...(typeof err.code === 'string' ? { code: err.code } : {}), resetAt: err.resetAt });
+  }
 });
 
 // Plugin route registration -- runs after every core middleware above, so
@@ -622,7 +650,8 @@ library.param('id', (req, res, next, id) => {
   if (!sourceFor(req).isValidId(id)) return res.status(400).json({ error: 'Invalid identifier' });
   next();
 });
-const libraryRoute = (read) => async (req, res) => {
+const libraryRoute = (read, { staysOnPage = false } = {}) => async (req, res) => {
+  const startedAt = Date.now();
   try {
     res.json(await read(sourceFor(req).library(req), req));
   } catch (err) {
@@ -630,6 +659,7 @@ const libraryRoute = (read) => async (req, res) => {
     // mark a server that can't be reached through this session again
     // (serverGone): that session ends, and the page offers to sign in again.
     if (typeof err?.userMessage === 'string') {
+      logUpstreamFailure(req, err, { type: sourceFor(req)?.type, startedAt, staysOnPage });
       const error = err.userMessage.slice(0, 300);
       if (err.serverGone) {
         sourceFor(req).auth.clearSession(req, res);
@@ -638,7 +668,7 @@ const libraryRoute = (read) => async (req, res) => {
       const status = Number.isInteger(err.status) && err.status >= 500 && err.status < 600 ? err.status : 503;
       return res.status(status).json({ error, code: 'SERVER_UNAVAILABLE' });
     }
-    sendUpstreamFailure(res, err);
+    sendUpstreamFailure(req, res, err, { type: sourceFor(req)?.type, startedAt, staysOnPage });
   }
 };
 library.get('/libraries', libraryRoute(lib => lib.libraries()));
@@ -653,10 +683,10 @@ library.get('/library/:id', libraryRoute((lib, req) => lib.libraryItems(req.para
   size: whole(req.query.size, 1000) || undefined,
   // Only the albums of one genre (a music library's genre ID, as its `genres` view lists them).
   genre: typeof req.query.genre === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(req.query.genre) ? req.query.genre : undefined,
-})));
+}), { staysOnPage: true })); // a slow list or row does not send anyone to sign in: what has loaded stays
 // Plex's Recommended rows for a library; other servers have none, and the page shows Recently Added instead.
-library.get('/library/:id/hubs', libraryRoute((lib, req) => (typeof lib.recommendedHubs === 'function' ? lib.recommendedHubs(req.params.id) : [])));
-library.get('/library/:id/recentlyadded', libraryRoute((lib, req) => lib.recentlyAdded(req.params.id)));
+library.get('/library/:id/hubs', libraryRoute((lib, req) => (typeof lib.recommendedHubs === 'function' ? lib.recommendedHubs(req.params.id) : []), { staysOnPage: true }));
+library.get('/library/:id/recentlyadded', libraryRoute((lib, req) => lib.recentlyAdded(req.params.id), { staysOnPage: true }));
 library.get('/show/:id/episodes', libraryRoute((lib, req) => lib.showEpisodes(req.params.id)));
 library.get('/show/:id/seasons', libraryRoute((lib, req) => lib.showSeasons(req.params.id)));
 library.get('/season/:id/episodes', libraryRoute((lib, req) => lib.seasonEpisodes(req.params.id)));
@@ -713,7 +743,7 @@ library.get('/lyric/:id/:track', async (req, res) => {
     res.status(502).json({ error: safeError(err) });
   }
 });
-library.get('/ondeck', libraryRoute(lib => lib.continueWatching()));
+library.get('/ondeck', libraryRoute(lib => lib.continueWatching(), { staysOnPage: true }));
 
 // Live TV from the media server's own tuners and guide (a server that has none answers { enabled: false }).
 library.get('/live/available', libraryRoute(async lib => ({ enabled: typeof lib.liveAvailable === 'function' ? await lib.liveAvailable() : false })));
@@ -881,7 +911,7 @@ library.post('/progress', async (req, res) => {
       await stopOwner(req);
       return res.status(403).json({ error: 'Playback time limit reached', code: 'QUOTA_EXCEEDED', resetAt: quota.resetAt });
     }
-    if (recentlyMarked.isRecent(await accountKeyForRequest(req), String(ratingKey))) return res.json({ ok: true, ignored: true });
+    if (recentlyMarked.isRecent(group, String(ratingKey))) return res.json({ ok: true, ignored: true });
     await source.watchState.reportProgress(req, { itemId: String(ratingKey), timeMs, state, durationMs });
     res.json({ ok: true });
   } catch (err) {
@@ -893,8 +923,8 @@ for (const [route, mark] of [['/watched/:id', 'markWatched'], ['/unwatched/:id',
   library.post(route, async (req, res) => {
     try {
       await sourceFor(req).watchState[mark](req, req.params.id);
-      const scope = await accountKeyForRequest(req);
-      recentlyMarked.mark(scope, req.params.id);
+      // For this person only: others on the same server or in the same household have places of their own.
+      recentlyMarked.mark(await syncGroupFor(req), req.params.id);
       res.json({ ok: true });
     } catch (err) {
       res.status(502).json({ error: safeError(err) });

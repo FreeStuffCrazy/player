@@ -257,6 +257,143 @@ test('the password form is used when the server has Quick Connect turned off', a
   }
 });
 
+test('a library of films is asked for a page at a time, in a fixed order, without the summaries', async () => {
+  const cookie = await session();
+  assert.equal((await request(`/api/library/library/${LIB}?sort=titleSort&start=1000&size=1000`, { cookie })).status, 200);
+  const sent = callsTo('/Items').at(-1).url.searchParams;
+  assert.equal(sent.get('StartIndex'), '1000');
+  assert.equal(sent.get('Limit'), '1000');
+  assert.equal(sent.get('SortBy'), 'SortName,DateCreated');
+  assert.doesNotMatch(sent.get('Fields'), /Overview|Genres/);
+});
+
+test('a failed load says what the media server answered, under a reference that is in the log', async () => {
+  const cookie = await session();
+  const logged = [];
+  const original = console.error;
+  const mocked = globalThis.fetch;
+  console.error = (...args) => logged.push(args.join(' '));
+  globalThis.fetch = async (value, init) => (new URL(value).pathname === '/Items' ? new Response('secret detail', { status: 500 }) : mocked(value, init));
+  try {
+    const failed = await request(`/api/library/library/${LIB}?sort=titleSort&start=1000&size=1000`, { cookie });
+    assert.equal(failed.status, 502);
+    assert.equal(failed.json.code, 'MEDIA_SERVER_ERROR');
+    assert.equal(failed.json.upstreamStatus, 500);
+    assert.equal(failed.json.error, 'Jellyfin answered with an error (HTTP 500)');
+    assert.match(failed.json.ref, /^[0-9a-f]{6}$/);
+    const line = logged.find(entry => entry.includes(`ref=${failed.json.ref}`));
+    assert.match(line, new RegExp(`GET /api/library/library/${LIB} server=jellyfin via=direct code=MEDIA_SERVER_ERROR status=500 start=1000 ms=\\d+`));
+    assert.doesNotMatch(failed.text + line, /secret detail/);
+  } finally { console.error = original; globalThis.fetch = mocked; }
+});
+
+test('a library the server answers 500 for is asked for again more simply, and the log says whether that helped', async () => {
+  const cookie = await session();
+  const logged = [];
+  const mocked = globalThis.fetch;
+  const { warn, error } = console;
+  console.warn = console.error = (...args) => logged.push(args.join(' '));
+  const lists = [];
+  let fails = params => params.has('Fields');
+  globalThis.fetch = async (value, init) => {
+    const url = new URL(value);
+    if (url.pathname !== '/Items' && url.pathname !== '/Artists/AlbumArtists') return mocked(value, init);
+    lists.push(url.searchParams);
+    return fails(url.searchParams) ? new Response('', { status: 500 }) : Response.json({ TotalRecordCount: 0, Items: [] });
+  };
+  const list = (id, extra = '') => request(`/api/library/library/${id}?sort=titleSort&start=0&size=1000${extra}`, { cookie });
+  try {
+    const sent = () => lists.map(params => [params.get('IncludeItemTypes'), params.has('Fields')]);
+    // The very same list without the extra fields, never grouped into collections either way.
+    assert.equal((await list(SHOWS)).status, 200);
+    const everything = 'Movie,Series,Video,MusicVideo';
+    assert.deepEqual(sent(), [[everything, true], [everything, false]]);
+    for (const params of lists) assert.equal(params.get('CollapseBoxSetItems'), 'false');
+    for (const same of ['ParentId', 'Recursive', 'IncludeItemTypes', 'SortBy', 'SortOrder', 'StartIndex', 'Limit', 'userId']) assert.equal(lists[1].get(same), lists[0].get(same), same);
+    assert.match(logged.at(-1), new RegExp(`^\\[upstream\\] simpler-list library=${SHOWS} server=jellyfin via=direct after=500 tried=plain result=ok start=0 ms=\\d+$`));
+    // One failure may be a passing one: the usual request gets another chance, and only then is the simpler one kept to.
+    lists.length = 0;
+    await list(SHOWS); await list(SHOWS);
+    assert.deepEqual(sent(), [[everything, true], [everything, false], [everything, false]]);
+    // A server that cannot do that either: only what the library holds, and every later page of the list the same way.
+    fails = params => params.get('IncludeItemTypes') === everything;
+    lists.length = 0;
+    const from = start => request(`/api/library/library/${HOME_VIDEOS}?sort=titleSort&start=${start}&size=1000`, { cookie });
+    assert.equal((await from(0)).status, 200);
+    assert.deepEqual(sent().at(-1), ['Movie,Video,MusicVideo', false]);
+    lists.length = 0;
+    assert.equal((await from(1000)).status, 200);
+    assert.deepEqual(sent(), [['Movie,Video,MusicVideo', false]]);
+    // Still so for someone who comes back to the list hours later.
+    const { now } = Date;
+    Date.now = () => now() + 12 * 60 * 60 * 1000;
+    try {
+      lists.length = 0;
+      assert.equal((await from(2000)).status, 200);
+      assert.deepEqual(sent(), [['Movie,Video,MusicVideo', false]]);
+    } finally { Date.now = now; }
+    // A list started again after one failure tries the usual way first.
+    lists.length = 0;
+    await from(0);
+    assert.deepEqual(sent()[0], [everything, true]);
+    // A remembered way that stops working gives way to the usual one when the list is started again.
+    fails = params => params.get('IncludeItemTypes') !== everything;
+    lists.length = 0;
+    assert.equal((await from(0)).status, 200);
+    assert.deepEqual(sent(), [['Movie,Video,MusicVideo', false], [everything, true]]);
+    fails = params => params.get('IncludeItemTypes') === everything;
+    // But a list begun the usual way is never carried on with a different one: its pages would not line up.
+    lists.length = 0;
+    assert.equal((await request(`/api/library/library/${MUSIC_VIDEOS}?sort=titleSort&start=1000&size=1000`, { cookie })).status, 502);
+    assert.deepEqual(sent(), [[everything, true], [everything, false]]);
+    // Music artists too, without the extra fields.
+    fails = params => params.has('Fields');
+    lists.length = 0;
+    assert.equal((await list(MUSIC, '&view=artists')).status, 200);
+    assert.deepEqual(lists.map(params => params.has('Fields')), [true, false]);
+    lists.length = 0;
+    await list(MUSIC, '&view=albums');
+    assert.equal(lists.length, 2, 'each view is remembered for itself');
+    // A server that fails every way: the first failure is shown.
+    fails = () => true;
+    lists.length = 0;
+    const failed = await list(MUSIC_VIDEOS);
+    assert.deepEqual([failed.status, failed.json.upstreamStatus, lists.length], [502, 500, 3]);
+    assert.ok(logged.some(line => line.includes(`library=${MUSIC_VIDEOS}`) && line.includes('tried=narrow result=500')));
+    // Other failures are not retried.
+    globalThis.fetch = async (value, init) => (new URL(value).pathname === '/Items' ? (lists.push(1), new Response('', { status: 503 })) : mocked(value, init));
+    lists.length = 0;
+    assert.equal((await list(MUSIC_VIDEOS)).json.upstreamStatus, 503);
+    assert.equal(lists.length, 1);
+  } finally { globalThis.fetch = mocked; console.warn = warn; console.error = error; }
+});
+
+test('a list that times out stays on the page after a longer wait; other requests still lead to signing in', async () => {
+  const cookie = await session();
+  const mocked = globalThis.fetch;
+  const original = console.error;
+  const timeout = AbortSignal.timeout;
+  const waits = [];
+  console.error = () => {};
+  AbortSignal.timeout = ms => { waits.push(ms); return timeout.call(AbortSignal, ms); };
+  globalThis.fetch = async (value, init) => {
+    if (['/Items', '/Items/Latest', '/UserItems/Resume'].includes(new URL(value).pathname) || new URL(value).pathname === `/Items/${MOVIE}`) throw new DOMException('slow', 'TimeoutError');
+    return mocked(value, init);
+  };
+  try {
+    const list = await request(`/api/library/library/${LIB}?sort=titleSort&start=1000&size=1000`, { cookie });
+    assert.deepEqual([list.status, list.json.code, list.json.error], [502, 'MEDIA_SERVER_TIMEOUT', 'Jellyfin took too long to answer']);
+    assert.ok(waits.includes(30000));
+    for (const row of [`library/${LIB}/recentlyadded`, 'ondeck']) {
+      const answer = await request(`/api/library/${row}`, { cookie });
+      assert.notEqual(answer.json?.code, 'MEDIA_SERVER_UNREACHABLE', row);
+    }
+    waits.length = 0;
+    assert.equal((await request(`/api/library/item/${MOVIE}`, { cookie })).json.code, 'MEDIA_SERVER_UNREACHABLE');
+    assert.ok(!waits.includes(30000));
+  } finally { globalThis.fetch = mocked; console.error = original; AbortSignal.timeout = timeout; }
+});
+
 test('browsing returns the same shapes the pages already use for Plex', async () => {
   const cookie = await session();
   assert.deepEqual((await request('/api/library/libraries', { cookie })).json,

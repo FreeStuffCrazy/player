@@ -47,9 +47,13 @@ let oversizedPlaylist = null;
 const oversizedBody = () => new Response('x'.repeat(4 * 1024 * 1024 + 1), {
   headers: { 'Content-Type': 'application/vnd.apple.mpegurl', ...(oversizedPlaylist === 'declared' ? { 'Content-Length': String(4 * 1024 * 1024 + 1) } : {}) },
 });
+// A test's own answers: path -> Response, or a function of the URL. Anything else is answered below.
+const answers = new Map();
 globalThis.fetch = async (value, options = {}) => {
   const url = new URL(value);
   calls.push({ url, options });
+  const own = answers.get(url.pathname);
+  if (own) return own(url);
   const json = body => Response.json(body);
   const p = url.pathname;
   const m = options.method || 'GET';
@@ -114,6 +118,7 @@ globalThis.fetch = async (value, options = {}) => {
     { type: 'movie', title: 'A Film', summary: '', Media: [{ channelIdentifier: 'abc-espn', beginsAt: 2000, endsAt: 5000 }] }] } });
   if (p === '/:/timeline') return new Response('');
   if (p === '/video/:/transcode/universal/stop') return new Response('');
+  if (/^\/(video|music)\/:\/transcode\/universal\/ping$/.test(p)) return new Response('');
   if (p === '/:/progress' || p === '/:/scrobble' || p === '/:/unscrobble') return new Response('');
   if (p === '/photo/:/transcode') return new Response(new Uint8Array(10), { headers: { 'Content-Type': 'image/jpeg' } });
   throw new Error(`Unexpected mocked upstream request: ${p}`);
@@ -121,10 +126,11 @@ globalThis.fetch = async (value, options = {}) => {
 const { app } = await import('../server.js');
 after(() => { globalThis.fetch = originalFetch; rmSync(temporary, { recursive: true, force: true }); });
 
-function request(url, { method = 'GET', body, cookie = '', headers: extraHeaders = {} } = {}) {
+function request(url, { method = 'GET', body, cookie = '', headers: extraHeaders = {}, ip } = {}) {
   return new Promise((resolve, reject) => {
     const socket = new Socket();
     socket.encrypted = true;
+    if (ip) Object.defineProperty(socket, 'remoteAddress', { value: ip });
     const req = new IncomingMessage(socket);
     req.url = url; req.method = method;
     const payload = body === undefined ? null : JSON.stringify(body);
@@ -149,8 +155,10 @@ function request(url, { method = 'GET', body, cookie = '', headers: extraHeaders
 const cookieFrom = (response, name) => [response.headers['set-cookie'] || []].flat().find(value => value.startsWith(name + '='))?.split(';')[0];
 const callsTo = pathname => calls.filter(call => call.url.pathname === pathname);
 
+// Sign-in is rate limited by address, so each one comes from its own.
+let signIns = 0;
 async function signIn() {
-  const start = await request('/api/auth/plex/pin', { method: 'POST' });
+  const start = await request('/api/auth/plex/pin', { method: 'POST', ip: `203.0.113.${++signIns}` });
   const poll = await request(`/api/auth/plex/poll?id=${start.json.id}`, { cookie: cookieFrom(start, 'freeStuffCrazyPlayerLogin') });
   assert.equal(poll.json.authenticated, true);
   return cookieFrom(poll, 'freeStuffCrazyPlayerSession');
@@ -342,6 +350,35 @@ test('live TV: a channel is tuned once, streamed as one MPEG-TS, kept alive, and
   assert.equal((await request('/api/library/live/stream?channelId=99-999&playbackId=plex-live-3', { cookie })).status, 404);
 });
 
+test('a page that goes on reporting keeps its own Plex session alive, paused or playing', async () => {
+  const cookie = await signIn();
+  const pings = () => callsTo('/video/:/transcode/universal/ping');
+  const report = async (playbackId, state) => {
+    const answer = await request('/api/playback/usage', { method: 'POST', cookie, body: { playbackId, state } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    return answer.status;
+  };
+  const before = pings().length;
+  assert.equal((await request('/api/start?key=5&playbackId=long-pause', { cookie })).status, 200);
+  const session = callsTo('/video/:/transcode/universal/start.m3u8').at(-1).url.searchParams.get('session');
+  assert.equal(await report('long-pause', 'paused'), 200);
+  assert.equal(pings().length, before + 1);
+  assert.equal(pings().at(-1).url.searchParams.get('session'), session);
+  assert.ok(pings().at(-1).options.headers['X-Plex-Token'], 'Plex ignores a ping without the token');
+  assert.equal(pings().at(-1).url.searchParams.has('X-Plex-Token'), false, 'which stays out of the address');
+  await report('long-pause', 'paused');
+  assert.equal(pings().length, before + 1, 'not at every report');
+  await report('another-page', 'paused');
+  await report('long-pause', 'stopped');
+  assert.equal(pings().length, before + 1, 'not for a page that does not own the stream, nor one that has ended');
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 26000;
+    assert.equal(await report('long-pause', 'paused'), 200);
+    assert.equal(pings().length, before + 2, 'and again as time goes by');
+  } finally { Date.now = now; }
+});
+
 test('Plex playlists are bounded at stream start and in the media proxy', async () => {
   const cookie = await signIn();
   try {
@@ -481,4 +518,68 @@ test('core counts music minutes apart from video: the media server says which, a
   assert.match(server, /recordUsage\(key,seconds,detail\);\s+notify\(usageListeners,key,seconds,detail\);/);
   assert.match(server, /kind = state\.active\?\.kind \?\? null;/);
   assert.match(server, /if \(kind === 'music'\) watchTimeMeter\.setKind\(viewerFor\(req\), String\(req\.query\.playbackId \|\| 'legacy'\), 'music'\);/);
+});
+
+let signedInOnce;
+const sharedSignIn = () => (signedInOnce ??= signIn()); // sign-ins are limited per address
+
+test('Plex refusing to mark an item is a failure, not a success, and is tried again', async t => {
+  const cookie = await sharedSignIn();
+  t.after(() => answers.clear());
+  answers.set('/:/scrobble', () => new Response('', { status: 500 }));
+  assert.equal((await request('/api/library/watched/5', { method: 'POST', cookie })).status, 502);
+  const finished = { method: 'POST', cookie, body: { ratingKey: '60', timeMs: 99000, durationMs: 100000, state: 'playing' } };
+  assert.equal((await request('/api/library/progress', finished)).status, 502);
+  answers.clear();
+  calls.length = 0;
+  assert.equal((await request('/api/library/progress', finished)).status, 200);
+  assert.equal(callsTo('/:/scrobble').length, 1);
+  answers.set('/:/progress', () => new Response('', { status: 401 }));
+  assert.equal((await request('/api/library/progress', { ...finished, body: { ratingKey: '60', timeMs: 5000, durationMs: 100000, state: 'paused' } })).status, 502);
+});
+
+test('two reports arriving together past the watched point count one play', async () => {
+  const cookie = await sharedSignIn();
+  calls.length = 0;
+  const body = { ratingKey: '80', timeMs: 99000, durationMs: 100000, state: 'playing' };
+  await Promise.all([1, 2].map(() => request('/api/library/progress', { method: 'POST', cookie, body })));
+  assert.equal(callsTo('/:/scrobble').length, 1);
+});
+
+test('marking watched and Continue Watching work without the server\'s account list', async t => {
+  const cookie = await sharedSignIn();
+  t.after(() => answers.clear());
+  answers.set('/api/v2/home/users', () => new Response('', { status: 503 })); // plex.tv is down
+  answers.set('/accounts', () => new Response('', { status: 401 }));
+  answers.set('/hubs/sections/1', () => Response.json({ MediaContainer: { Hub: [{ hubIdentifier: 'movie.inprogress', Metadata: [{ ratingKey: '5', type: 'movie', title: 'Test Movie', lastViewedAt: 1 }] }] } }));
+  for (const id of [4, 5]) answers.set(`/hubs/sections/${id}`, () => Response.json({ MediaContainer: {} }));
+  calls.length = 0;
+  assert.equal((await request('/api/library/watched/5', { method: 'POST', cookie })).status, 200);
+  assert.equal(callsTo('/:/scrobble').length, 1);
+  assert.equal((await request('/api/library/unwatched/5', { method: 'POST', cookie })).status, 200);
+  const row = await request('/api/library/ondeck', { cookie });
+  assert.equal(row.status, 200);
+  assert.deepEqual(row.json.map(item => item.ratingKey), ['5']);
+});
+
+test('a profile with no libraries gets an empty page', async t => {
+  const cookie = await sharedSignIn();
+  t.after(() => answers.clear());
+  answers.set('/library/sections', () => Response.json({ MediaContainer: { size: 0 } }));
+  assert.deepEqual((await request('/api/library/libraries', { cookie })).json, []);
+});
+
+test('a media server slow to start a stream is something to wait for, not a refusal', async t => {
+  const cookie = await sharedSignIn();
+  t.after(() => answers.clear());
+  answers.set('/video/:/transcode/universal/decision', () => { throw new DOMException('timed out', 'TimeoutError'); });
+  const slow = await request('/api/start?key=5', { cookie });
+  assert.equal(slow.status, 503);
+  assert.equal(slow.json.code, 'MEDIA_SERVER_SLOW');
+});
+
+test('the sign-in page can be reached while a sign-in the server no longer takes is still there', async () => {
+  const cookie = await sharedSignIn();
+  assert.equal((await request('/login', { cookie })).status, 302);
+  assert.notEqual((await request('/login?again=1', { cookie })).status, 302);
 });

@@ -3,9 +3,11 @@
 
 import { createHash } from 'node:crypto';
 import { plexDeviceHeaders } from './plex-connection.js';
+import { nextEpisodeAfter } from './next-episode.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TEXT_FORMATS, TRACK_ID } from './subtitles.js';
 import { AUDIO_ID, defaultAudioTrack, describeAudioTrack, orderAudioTracks } from './audio-tracks.js';
 import { parseLyrics } from './lyrics.js';
+import { LIBRARY_LIST_TIMEOUT_MS } from './media-server-wait.js';
 
 const THUMBNAIL_PRESETS = {
   landscape: { width: 600, height: 338 },
@@ -88,7 +90,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       const genres = await plexApi(`/library/sections/${encodeURIComponent(id)}/genre?type=9`).catch(() => null);
       return (genres?.MediaContainer?.Directory || []).length > 0;
     };
-    return Promise.all(data.MediaContainer.Directory.map(async (d) => ({
+    return Promise.all((data.MediaContainer.Directory || []).map(async (d) => ({
       id: d.key, title: d.title, type: typeOf(d),
       // Ways to list a library besides its default (the first): see "Music" in PLUGIN_DEVELOPMENT.md.
       ...(d.type === 'artist' ? { views: (await hasGenres(d.key)) ? MUSIC_VIEWS : MUSIC_VIEWS.filter((view) => view.id !== 'genres') } : {}),
@@ -102,7 +104,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
   async function libraryItems(id, { sort = 'addedAt:desc', start = 0, size, view, genre } = {}) {
     // A music library's genres (those of its albums), each opening the albums that have it.
     if (view === 'genres') {
-      const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/genre?type=9`);
+      const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/genre?type=9`, { timeoutMs: LIBRARY_LIST_TIMEOUT_MS });
       const all = (data.MediaContainer.Directory || []).map((d) => ({ ratingKey: String(d.key), type: 'genre', title: d.title, sortTitle: d.title }));
       all.sort((a, b) => a.title.localeCompare(b.title));
       return { total: all.length, items: size ? all.slice(start, start + size) : all };
@@ -115,7 +117,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       ...(genre && VIEW_TYPES[view] ? [`${VIEW_TYPES[view] === 10 ? 'album.genre' : 'genre'}=${encodeURIComponent(genre)}`] : []),
       ...(size ? [`X-Plex-Container-Start=${start}`, `X-Plex-Container-Size=${size}`] : []),
     ].join('&');
-    const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/all?${query}`);
+    const data = await plexApi(`/library/sections/${encodeURIComponent(id)}/all?${query}`, { timeoutMs: LIBRARY_LIST_TIMEOUT_MS });
     if (view === 'tracks') return { total: data.MediaContainer.totalSize, items: (data.MediaContainer.Metadata || []).map(mapEpisode) };
     const items = (data.MediaContainer.Metadata || []).map((m) => {
       const media = m.Media?.[0];
@@ -544,6 +546,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       if (entry.type !== 'episode' || !entry.grandparentKey) continue;
       if (perShow.has(entry.grandparentKey)) continue; // sorted desc -- first hit is newest
       perShow.set(entry.grandparentKey, {
+        grandparentKey: entry.grandparentKey,
         parentKey: entry.parentKey,
         ratingKey: entry.ratingKey,
         grandparentTitle: entry.grandparentTitle,
@@ -555,6 +558,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       const existing = perShow.get(grandparentKey);
       if (!existing || local.updatedAt > existing.updatedAt) {
         perShow.set(grandparentKey, {
+          grandparentKey,
           parentKey: local.parentKey,
           ratingKey: local.ratingKey,
           grandparentTitle: local.grandparentTitle,
@@ -573,7 +577,14 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       try {
         const episodes = await seasonEpisodes(seasonId);
         const idx = episodes.findIndex((e) => e.ratingKey === entry.ratingKey);
-        const next = idx >= 0 ? episodes[idx + 1] : null;
+        let next = idx >= 0 ? episodes[idx + 1] : null;
+        // The last of its season: on to the first of the next one.
+        const showId = idx >= 0 && !next ? parseMetadataId(entry.grandparentKey) : null;
+        if (showId) {
+          const all = await showEpisodes(showId);
+          const following = nextEpisodeAfter(all, entry.ratingKey);
+          next = following && all.find((e) => String(e.ratingKey) === following.ratingKey);
+        }
         if (!next) continue;
         results.push({
           ...next,

@@ -4,7 +4,7 @@
 import { normalizeLanguage } from './subtitles.js';
 
 // Plex stream IDs and Jellyfin or Emby stream indexes are digits.
-export const AUDIO_ID = /^[0-9]{1,9}$/;
+export const AUDIO_ID = /^[0-9]{1,10}$/;
 
 const MAX_LABEL = 80;
 const MAX_TRACKS = 40;

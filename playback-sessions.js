@@ -3,6 +3,7 @@ import { inSession } from './screen-id.js';
 export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, now = Date.now }) {
   const viewers = new Map();
   const locks = new Map();
+  const idled = new Map(); // owner -> the playback whose stream was stopped for being idle
   // Waits for the owner's operation in progress to end, for at most `waitMs` (or until `signal` says not to bother).
   async function lockReleased(owner, waitMs, signal) {
     let timer, stopWaiting;
@@ -30,6 +31,7 @@ export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, no
         state = { active: null, tuned: null, touched: now() }; viewers.set(owner, state);
       }
       state.touched = now();
+      if (create) idled.delete(owner);
       try { return await operation(state); }
       finally { if (!state.active && !state.tuned) viewers.delete(owner); }
     } finally { locks.delete(owner); unlock(); }
@@ -68,11 +70,23 @@ export function createPlaybackSessions({ maximum = 8, idleMs = 1800000, stop, no
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     },
+    // The stream this page started, if it still has one. Looking is not using it: only media requests put off the
+    // idle limit, so a page left paused does not hold its stream for ever.
+    streamOf(owner, playbackId) {
+      const state = viewers.get(owner);
+      return state?.active && state.playbackId === playbackId ? state.active : null;
+    },
+    // Whether this page's stream was stopped for being idle, with no other started since.
+    wentIdle(owner, playbackId) { return idled.has(owner) && idled.get(owner) === playbackId; },
     async prune() {
       // A stream that is one long request (live TV) asks for nothing more while it is watched; it says itself whether it is in use.
       for (const state of viewers.values()) if (state.inUse?.()) state.touched = now();
       await Promise.all([...viewers].filter(([owner, state]) => !locks.has(owner) && now() - state.touched >= idleMs)
-        .map(([owner]) => run(owner, stopState, { create: false })));
+        .map(([owner, state]) => {
+          if (state.active && state.playbackId) idled.set(owner, state.playbackId);
+          if (idled.size > 1000) idled.delete(idled.keys().next().value);
+          return run(owner, stopState, { create: false });
+        }));
     },
     async close() { await Promise.all([...viewers.values()].map(stopState)); viewers.clear(); },
   };

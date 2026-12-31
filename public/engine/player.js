@@ -30,7 +30,7 @@ const ITERATOR_CLOSE_TIMEOUT_MS = 1500;
 // How long a finished track's audio waits for the next track to finish opening, before ending as usual.
 const PREPARE_WAIT_MS = 4000;
 
-// How often a page in the background clears out the video frames that have already been played.
+// How often a page in the background does what each animation frame does in one that is showing.
 const BACKGROUND_VIDEO_TRIM_MS = 500;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function clamp(value, min, max) {
@@ -121,7 +121,9 @@ export class Player {
       clearInterval(this.backgroundTimer);
       this.backgroundTimer = null;
       if (typeof document !== 'undefined' && document.hidden) {
-        this.backgroundTimer = setInterval(() => this.discardPlayedVideo(), BACKGROUND_VIDEO_TRIM_MS);
+        // The rest of what a frame does goes on too: ending, resuming after a pause to buffer, and moving on to the
+        // next track all happen there, and without them music fell silent after the track (or the one queued behind it).
+        this.backgroundTimer = setInterval(() => this.advance(performance.now(), { hidden: true }), BACKGROUND_VIDEO_TRIM_MS);
       }
     };
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
@@ -173,6 +175,7 @@ export class Player {
   async load(url, { direct = false, readAheadSeconds = 0, readAheadMaxBytes, readAheadParallelism = 2, startTime = 0 } = {}) {
     this.setState('loading');
     ++this.generation;
+    this.seeking = false; // a seek this load overtakes returns without saying so
     // Loading over a track that is already playing (music moving on without a page reload): silence it first.
     this.audioRing?.setRunning(false);
     this.clock.stop();
@@ -180,14 +183,17 @@ export class Player {
     this.disposePreviousInputs();
     const sourceOptions = { maxCacheSize: this.quality === 'ultra' ? 24 * 1024 * 1024 : 8 * 1024 * 1024 };
     // Through the relay, a media server that is slow to answer is waited for (see media-retry.js).
-    const relayFetch = createRetryingFetch({ onWaiting: (detail) => this.onMediaWait(detail) });
+    const relayFetch = createRetryingFetch({
+      onWaiting: (detail) => this.onMediaWait(detail),
+      onGone: () => this.streamGone(input),
+    });
     if (readAheadSeconds > 0 && !direct) {
       this.prefetcher = new SegmentPrefetcher({ readAheadSeconds, maxBytes: readAheadMaxBytes, parallelism: readAheadParallelism, fetchFn: relayFetch });
       sourceOptions.fetchFn = this.prefetcher.fetch;
     } else if (!direct) {
       sourceOptions.fetchFn = relayFetch;
     }
-    this.input = new Input({ formats: ALL_FORMATS, source: new UrlSource(url, direct ? {
+    const input = new Input({ formats: ALL_FORMATS, source: new UrlSource(url, direct ? {
       ...sourceOptions,
       fetchFn: (resource, init = {}) => fetch(resource, {
         ...init,
@@ -195,6 +201,7 @@ export class Player {
       }),
       getRetryDelay: () => null,
     } : sourceOptions) });
+    this.input = input;
 
     this.videoTrack = await this.input.getPrimaryVideoTrack();
     this.audioTrack = await this.input.getPrimaryAudioTrack();
@@ -246,6 +253,7 @@ export class Player {
     this.audioRing?.setRunning(false);
     this.clock.stop();
     ++this.generation;
+    this.seeking = false;
     this.liveAbort?.abort();
     this.disposePreviousInputs();
     this.audioNode?.disconnect();
@@ -316,9 +324,16 @@ export class Player {
     const abandoned = () => this.prepared !== prepared || generation !== this.generation || this.destroyed;
     try {
       const sourceOptions = { maxCacheSize: this.quality === 'ultra' ? 24 * 1024 * 1024 : 8 * 1024 * 1024 };
+      // As in load(), but it speaks for the page only once this track is the one playing.
+      const relayFetch = createRetryingFetch({
+        onWaiting: (detail) => { if (this.input === prepared.input) this.onMediaWait(detail); },
+        onGone: () => this.streamGone(prepared.input),
+      });
       if (readAheadSeconds > 0) {
-        prepared.prefetcher = new SegmentPrefetcher({ readAheadSeconds, parallelism: readAheadParallelism });
+        prepared.prefetcher = new SegmentPrefetcher({ readAheadSeconds, parallelism: readAheadParallelism, fetchFn: relayFetch });
         sourceOptions.fetchFn = prepared.prefetcher.fetch;
+      } else {
+        sourceOptions.fetchFn = relayFetch;
       }
       prepared.input = new Input({ formats: ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
       prepared.track = await prepared.input.getPrimaryAudioTrack();
@@ -712,19 +727,27 @@ export class Player {
   renderFrame(now) {
     if (this.destroyed) return;
     this.animationFrame = requestAnimationFrame(this.renderFrame);
+    this.advance(now);
+  }
+
+  // One step of playback. Hidden, nothing is drawn, and too few frames waiting is no reason to stop the sound.
+  advance(now, { hidden = false } = {}) {
+    if (this.destroyed) return;
+    this.hidden = hidden;
 
     if (this.isLive && this.wantsPlayback && this.videoEnded && this.audioEnded
       && this.videoQueue.length === 0 && (!this.audioRing || this.audioRing.availableFrames === 0)) {
       this.fail(new Error('Live stream ended'));
     }
 
+    // (Before the clock leaves the sound behind: that forgets a crossing nobody has asked about yet.)
+    if (this.chained && this.clock.takeCrossing()) this.commitChained();
     if (!this.seeking && this.audioEnded && this.audioRing?.availableFrames === 0) {
       this.clock.useWallClock();
     }
-    if (this.chained && this.clock.takeCrossing()) this.commitChained();
     const mediaTime = this.clock.currentTime;
     const videoPresentationTime = this.getVideoPresentationTime(mediaTime);
-    this.renderVideo(videoPresentationTime);
+    if (hidden) this.discardPlayedVideo(); else this.renderVideo(videoPresentationTime);
     this.updatePlaybackBarrier();
     this.finishIfPlayedOut();
 
@@ -789,7 +812,7 @@ export class Player {
     const audioTarget = this.rebuffering && !this.isLive
       ? Math.min(AUDIO_RESUME_SECONDS, AUDIO_CAPACITY_SECONDS / 2) : AUDIO_START_SECONDS;
     const audioReady = !this.audioTrack || this.audioSeconds >= audioTarget || this.audioEnded;
-    const videoReady = !this.videoTrack
+    const videoReady = !this.videoTrack || this.hidden
       || videoAhead >= VIDEO_START_SECONDS
       || (this.videoQueue.length >= this.videoQueueCapacity && videoAhead > 0)
       || this.videoEnded;
@@ -800,7 +823,7 @@ export class Player {
     const videoPresentationTime = this.getVideoPresentationTime(mediaTime);
     const videoAhead = this.videoSecondsAhead(videoPresentationTime);
     const audioSafe = !this.audioTrack || this.audioSeconds >= AUDIO_REBUFFER_SECONDS || this.audioEnded;
-    const videoSafe = !this.videoTrack
+    const videoSafe = !this.videoTrack || this.hidden
       || videoAhead >= VIDEO_REBUFFER_SECONDS
       || (this.videoQueue.length >= Math.min(2, this.videoQueueCapacity) && videoAhead > 0)
       || this.videoEnded;
@@ -872,10 +895,19 @@ export class Player {
     this.onStateChange(state, detail);
   }
 
+  // The media server ended the stream being played. What is already downloaded would last a while longer, but the
+  // page has to start another either way, so it is told now. (While loading, the load itself fails.)
+  streamGone(input) {
+    if (this.destroyed || this.input !== input || this.state === 'loading' || this.state === 'error' || this.state === 'ended') return;
+    this.prefetcher?.dispose(); // or it would go on asking for the rest
+    this.fail(new Error('Stream ended by the media server: 410'));
+  }
+
   fail(err) {
+    const wanted = this.wantsPlayback;
     this.wantsPlayback = false;
     this.audioRing?.setRunning(false);
     this.clock.stop();
-    this.setState('error', { error: err });
+    this.setState('error', { error: err, wanted });
   }
 }

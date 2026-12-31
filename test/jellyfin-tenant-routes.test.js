@@ -32,6 +32,8 @@ export default {
       return address;
     },
     fetch: (url, init) => globalThis.__tenantFetch(url, init),
+    route: url => (url.startsWith('relay://') ? 'relay' : 'direct'),
+    answeredBy: response => (response.headers.get('x-test-relay') ? 'relay' : null),
     maxBitrate: url => (url.startsWith('https://capped.example/c/abc') ? 2000 : null),
     displayAddress: url => (url === 'relay://abc123' ? 'linked-name' : null),
     prompt: { hint: 'Enter your server name or address.', label: 'Server name or address', placeholder: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', extra: 'ignored' },
@@ -195,10 +197,40 @@ test('a server named with a plugin scheme signs in, plays, and keeps its own quo
   assert.ok(globalThis.__keys.includes(`jellyfin:${'6'.repeat(32)}@abc123`), JSON.stringify(globalThis.__keys));
 });
 
+test('the log says how a server is reached and who answered, and a relay’s own error is not asked for again', async () => {
+  const { cookie } = await signIn('linked-name', { ip: '203.0.113.21' });
+  const mocked = globalThis.__tenantFetch;
+  const { warn, error } = console;
+  const logged = [];
+  console.warn = console.error = (...args) => logged.push(args.join(' '));
+  let headers = {};
+  let asked = 0;
+  globalThis.__tenantFetch = async (value, options) => {
+    if (new URL(value).pathname !== '/Items') return mocked(value, options);
+    asked += 1;
+    return new Response('', { status: 500, headers });
+  };
+  try {
+    const fromServer = await request(`/api/library/library/${LIB}?sort=titleSort`, { cookie });
+    assert.equal(asked, 3, 'the usual way and the two simpler ones');
+    assert.equal(fromServer.json.error, 'Jellyfin answered with an error (HTTP 500)');
+    assert.match(logged.at(-1), / server=jellyfin via=relay code=MEDIA_SERVER_ERROR status=500 /);
+    headers = { 'x-test-relay': '1' };
+    asked = 0;
+    const fromRelay = await request(`/api/library/library/${LIB}?sort=titleSort`, { cookie });
+    assert.equal(asked, 1);
+    assert.equal(fromRelay.json.error, 'The connection to Jellyfin failed (HTTP 500)');
+    assert.match(logged.at(-1), / server=jellyfin via=relay from=relay code=MEDIA_SERVER_ERROR status=500 /);
+    assert.doesNotMatch(logged.join(' '), /abc123|linked-name/, 'the server is not named');
+  } finally { globalThis.__tenantFetch = mocked; console.warn = warn; console.error = error; }
+});
+
 test('the signed-in person sees their server and what to type to sign in to it', async () => {
   const { cookie } = await signIn('linked-name', { ip: '203.0.113.20' });
   const me = (await request('/api/auth/me', { cookie })).json;
   assert.deepEqual(me.server, { name: 'Linked', address: 'linked-name' }, 'what was typed, not the plugin’s internal address');
+  if (me.version !== null) assert.match(me.version, /^(v\d+\.\d+\.\d+|[0-9a-f]{7})$/, 'which copy of the player this is, for a report');
+  assert.ok('version' in me);
   assert.equal(credentialOf(cookie).serverAddress, 'linked-name');
 
   // A session from before the typed address was kept still shows it: the plugin names the server.
@@ -224,6 +256,9 @@ test('a server the plugin can’t reach is explained, and one that is gone ends 
     assert.deepEqual(offline.json, { error: 'Your server isn’t connected right now.', code: 'SERVER_UNAVAILABLE' });
 
     globalThis.__flaky = { status: 410, userMessage: 'That server is no longer linked.', serverGone: true };
+    const starting = await request(`/api/start?key=${MOVIE}&playbackId=gone-play`, { cookie });
+    assert.equal(starting.status, 401, JSON.stringify(starting.json));
+    assert.equal(starting.json.code, 'SERVER_GONE');
     const gone = await request('/api/library/libraries', { cookie });
     assert.equal(gone.status, 401);
     assert.deepEqual(gone.json, { error: 'That server is no longer linked.', code: 'SERVER_GONE' });
@@ -247,6 +282,23 @@ test('a connection failure the plugin explains is shown; other failures stay gen
   const generic = await request('/api/auth/jellyfin/start', { method: 'POST', body: { server: 'https://down.example' } });
   assert.equal(generic.status, 400);
   assert.equal(generic.json.error, 'Could not reach a Jellyfin server at that address.', 'raw connection errors never reach the page');
+});
+
+test('a sign-in that could not start is logged with its reason and without the address', async () => {
+  const { warn } = console;
+  const logged = [];
+  console.warn = (...args) => logged.push(args.join(' '));
+  try {
+    for (const server of ['http://tenant.example', 'https://self-signed.example', 'https://down.example']) {
+      await request('/api/auth/jellyfin/start', { method: 'POST', body: { server }, ip: '203.0.113.40' });
+    }
+  } finally { console.warn = warn; }
+  const lines = logged.filter(line => line.startsWith('[signin]'));
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], / step=start status=400 typed=yes reason="Only https:\/\/ Jellyfin servers are allowed\."/);
+  assert.match(lines[1], /reason="That server’s certificate isn’t trusted\."/);
+  assert.match(lines[2], /reason="Could not reach a Jellyfin server at that address\." cause="/);
+  assert.doesNotMatch(lines.join('\n'), /tenant\.example|self-signed\.example|down\.example/);
 });
 
 test('a user signs in to their own server and uses it for the whole session', async () => {

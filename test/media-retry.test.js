@@ -101,3 +101,15 @@ test('Standard playback waits about as long through hls.js', () => {
     assert.ok(total >= 45000 && total <= 65000, `about a minute of retries, got ${total} ms`);
   }
 });
+
+test('a stream the server has ended is reported at once and not asked for again', async () => {
+  const time = clock();
+  const server = upstream([new Response('', { status: 410 }), new Response('', { status: 404 })]);
+  let gone = 0;
+  const fetch = createRetryingFetch({ fetchFn: server.fetchFn, onGone: () => { gone += 1; }, ...time });
+  assert.equal((await fetch('/proxy/00001.ts')).status, 410);
+  assert.equal(gone, 1);
+  assert.equal(server.calls.length, 1);
+  assert.equal((await fetch('/proxy/00002.ts')).status, 404);
+  assert.equal(gone, 1, 'a segment that is missing is not a stream that is gone');
+});

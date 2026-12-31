@@ -5,8 +5,8 @@
 // subtitles a server only offers burned into the picture) is `kind: 'burn'`: the
 // server draws it into the video, which needs the stream to restart.
 
-// Track IDs are Plex stream IDs (digits) or Jellyfin stream indexes (digits).
-export const TRACK_ID = /^[0-9]{1,6}$/;
+// Track IDs are Plex stream IDs (digits, which pass a million on a large server) or Jellyfin stream indexes (digits).
+export const TRACK_ID = /^[0-9]{1,10}$/;
 
 const MAX_LABEL = 80;
 const MAX_TRACKS = 60;
@@ -89,7 +89,8 @@ export function toWebVtt(text) {
     if (timing < 0) continue;
     const [from, to] = lines[timing].split('-->').map(part => part.trim().split(/\s+/)[0]);
     if (!SRT_TIME.test(from) || !SRT_TIME.test(to)) continue;
-    const body = lines.slice(timing + 1).join('\n').trim();
+    // {\an8} and the like say where to put the text or how to style it, in a format SubRip only borrowed.
+    const body = lines.slice(timing + 1).join('\n').replace(/\{\\[^}\n]*\}/g, '').trim();
     if (!body) continue;
     cues.push(`${stamp(from)} --> ${stamp(to)}\n${body}`);
   }
