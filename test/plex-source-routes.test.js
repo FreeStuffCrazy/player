@@ -263,8 +263,8 @@ test('live TV: the DVR\'s mapped channels and its guide come from Plex', async (
   assert.deepEqual((await request('/api/library/live/available', { cookie })).json, { enabled: true });
   const channels = (await request('/api/library/live/channels', { cookie })).json;
   assert.equal(channels.enabled, true);
-  assert.deepEqual(channels.channels.map(channel => [channel.id, channel.number, channel.name]), [['25-003', '003', 'KNTV'], ['25-038', '038', 'ESPN']],
-    'only channels that are on, and that the lineup names, in channel order');
+  assert.deepEqual(channels.channels.map(channel => [channel.id, channel.number, channel.name]), [['25-003', '003', 'KNTV'], ['25-011', '011', ''], ['25-038', '038', 'ESPN']],
+    'only channels that are on, in channel order; one the lineup does not name is shown by its number');
   const guide = (await request('/api/library/live/guide?ids=25-038,25-003&start=0&end=7000000', { cookie })).json.channels;
   assert.deepEqual(guide['25-003'].programs.map(program => [program.title, program.start, program.end]), [['The Show: Pilot', 1_000_000, 4_600_000]], 'an airing outside the window is left out');
   assert.deepEqual(guide['25-038'].programs.map(program => [program.title, program.description, program.start]), [['A Film', '', 2_000_000], ['The Show: Pilot', 'It begins', 5_000_000]], 'in order of start');

@@ -12,7 +12,7 @@ import { QUALITY_LEVELS, normalizeQuality, qualityTiers, plexProfileConstraints 
 import { directPlexOrigin, fetchAvatar, mediaProxyPath, readBodyText, safeError } from './security.js';
 import { plexSessionId, createPlexSessionProbe, fetchPlexSegment } from './plex-session.js';
 import { sendMediaServerSlow } from './media-server-wait.js';
-import { createLiveCache, createPlexLibrary } from './plex-library.js';
+import { createLiveCache, createPlexLibrary, PLEX_LIVE_CHANNEL } from './plex-library.js';
 import { createPlexAuth } from './plex-auth.js';
 import { plexDeviceHeaders } from './plex-connection.js';
 import { createOwnerLink } from './plex-owner-link.js';
@@ -881,7 +881,7 @@ export async function createPlexSource({ id = 'plex', config, plugins, store, pi
     // Plex item keys are numeric ratingKeys.
     isValidId: value => typeof value === 'string' && /^\d+$/.test(value),
     // A Live TV channel is a DVR and a channel number: `<dvr>-<number>`.
-    isValidChannelId: value => typeof value === 'string' && /^\d{1,6}-[0-9A-Za-z]{1,20}$/.test(value),
+    isValidChannelId: value => typeof value === 'string' && PLEX_LIVE_CHANNEL.test(value),
     auth: plexAuth,
     registerRoutes,
     library(req) {

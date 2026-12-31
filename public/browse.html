@@ -1539,6 +1539,7 @@
     // Update shared navigation; each plugin renders its own tab content.
     async function openPluginTab(tab) {
       musicHost.stop(); // a plugin's tab (Live TV and the like) is not music
+      if (activePluginTab !== tab) closeActiveTab(); // one plugin's view at a time
       endSearch();
       viewGuard.begin(); // a library still loading must not draw behind this tab
       onLibraryPage = false;
@@ -1546,6 +1547,7 @@
       rememberView();
       showContinueSection(false);
       showRecentSection(false);
+      viewSwitchEl.hidden = true; // Artists / Albums / Tracks belong to the library just left
       hideDetailHeader();
       [...librariesEl.children].forEach((btn) => btn.classList.toggle('active', btn.dataset.id === tab.id));
       revealActiveTab();

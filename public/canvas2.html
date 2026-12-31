@@ -2484,7 +2484,9 @@
       // Live stream source is opaque to core: whatever registered the tab that
       // linked here owns the endpoint. Restrict to a same-origin relative path.
       const liveSrc = urlParams.get('src') || '';
-      const liveTarget = liveSrc.startsWith('/') && !liveSrc.startsWith('//') ? new URL(liveSrc, location.origin) : null;
+      const liveUrlParsed = liveSrc.startsWith('/') && !liveSrc.startsWith('//') ? new URL(liveSrc, location.origin) : null;
+      // (Checked after parsing: dot segments can turn a relative path into "//another-host/..".)
+      const liveTarget = liveUrlParsed && liveUrlParsed.pathname.startsWith('/api/') ? liveUrlParsed : null;
       if (liveTarget) { liveTarget.searchParams.set('playbackId', playbackId); }
       // The stream is asked for at the current quality, like on-demand playback.
       function buildLiveUrl() {
@@ -2498,7 +2500,7 @@
       // Live streams have no fixed duration/seek target and isn't scrobble-tracked
       // the way VOD is — hide the controls that don't apply.
       // A channel from the server's own Live TV is remembered for the tab's "Recently watched" row once it plays.
-      if (isLive && /^[A-Za-z0-9_-]{1,64}$/.test(urlParams.get('channelId') || '')) {
+      if (isLive && /^[A-Za-z0-9._-]{1,64}$/.test(urlParams.get('channelId') || '')) {
         const channelId = urlParams.get('channelId');
         const scope = fetch('/api/auth/me').then(res => (res.ok ? res.json() : null)).then(me => me?.playbackScope).catch(() => null);
         let checks = 0;

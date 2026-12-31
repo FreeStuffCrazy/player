@@ -1,5 +1,5 @@
 const PREFIX = 'freeStuffCrazyPlayer.liveChannels.';
-const VALID = /^[A-Za-z0-9_-]{1,64}$/;
+const VALID = /^[A-Za-z0-9._-]{1,64}$/;
 export function readRecentChannels(scope, storage) {
   if (!scope) return [];
   try {

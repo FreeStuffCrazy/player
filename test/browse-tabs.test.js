@@ -35,6 +35,12 @@ test('the tab on screen is scrolled into view wherever it is chosen', () => {
   assert.ok(reveals >= lights, `${reveals} reveals for ${lights} places a tab is lit`);
 });
 
+test('opening a plugin tab such as Live TV hides the switch of the music library just left', () => {
+  const open = html.slice(html.indexOf('async function openPluginTab'), html.indexOf('function chooseView'));
+  assert.ok(open.indexOf('viewSwitchEl.hidden = true;') > 0);
+  assert.ok(open.indexOf('viewSwitchEl.hidden = true;') < open.indexOf('hideDetailHeader();'), 'before the row that holds it is hidden or shown');
+});
+
 test('arrows at the ends of the tab row scroll it, and show only when there is more that way', () => {
   assert.match(html, /id="tabsPrev"[^>]*aria-label="Scroll tabs left"[^>]*hidden/);
   assert.match(html, /id="tabsNext"[^>]*aria-label="Scroll tabs right"[^>]*hidden/);

@@ -140,6 +140,7 @@
   "bundled-sources.js",
   "emby-source.js",
   "sources.js",
+  "test/plex-live-channels.test.js",
   "test/plex-source-routes.test.js",
   "account-ids.js",
   "recently-marked.js",

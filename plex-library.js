@@ -1,6 +1,7 @@
 // Adapted from drive-in (server/index.js Plex API routes + server/plex-thumbnails.js),
 // trimmed: no disk cache for thumbnails, no retry wrapper.
 
+import { createHash } from 'node:crypto';
 import { plexDeviceHeaders } from './plex-connection.js';
 import { describeTrack, orderTracks, toWebVtt, readSubtitleText, TEXT_FORMATS, TRACK_ID } from './subtitles.js';
 import { AUDIO_ID, defaultAudioTrack, describeAudioTrack, orderAudioTracks } from './audio-tracks.js';
@@ -24,6 +25,9 @@ const MUSIC_TYPES = new Set(['artist', 'album', 'track']);
 // The pictures a page may ask for: an item's art, or a playlist's composite of its tracks' art.
 const THUMBNAIL_PATH = /^\/(?:library\/metadata\/\d+\/(?:thumb|art|banner)|playlists\/\d+\/composite)(?:\/\d+)?$/;
 const MUSIC_VIEWS = [{ id: 'artists', label: 'Artists' }, { id: 'albums', label: 'Albums' }, { id: 'tracks', label: 'Tracks' }, { id: 'genres', label: 'Genres' }];
+
+// A Live TV channel's id, `<dvr>-<number>`: at most 64 characters, as the pages that remember one allow.
+export const PLEX_LIVE_CHANNEL = /^(\d{1,6})-([0-9A-Za-z][0-9A-Za-z._-]{0,56})$/;
 
 // What is remembered of a server's Live TV for one token. A library client lasts for one request, so whoever makes them
 // keeps this and hands it to each (see plex-source.js).
@@ -604,8 +608,9 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
 
   // ---- Live TV -------------------------------------------------------------
   // Plex keeps a DVR (its tuners) and a guide provider for it. A channel is named here `<dvr>-<channel number>`, as the
-  // number the lineup gives it (such as 038).
-  const LIVE_CHANNEL = /^(\d{1,6})-([0-9A-Za-z]{1,20})$/;
+  // number the lineup gives it (such as 038, an antenna's 7.1, or the id an XMLTV guide uses).
+  const LIVE_CHANNEL = PLEX_LIVE_CHANNEL;
+  const STATION_KEY = /^[0-9a-f]{24}-([0-9a-f]{24})$/; // Plex's own guide: `<lineup>-<station>`
   const LIVE_CACHE_MS = 300000;
   const LIVE_SESSION_PATH = /^\/livetv\/sessions\/[A-Za-z0-9-]{1,80}$/;
   const GUIDE_CACHE_MS = 120000;
@@ -620,7 +625,11 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
     return dvrs;
   }
   // The channels a DVR has mapped to its tuners, with the lineup's names for them. A DVR can have several devices, each with
-  // its own lineup, so a channel can be tuned under more than one key; they are tried in turn.
+  // its own lineup, so a channel can be tuned under more than one key; they are tried in turn. Lineups of two places can
+  // also give one number to different stations (two cities can each have a channel 2), and those are kept apart: only the same station,
+  // by its id in the key or by its name, is one channel.
+  // A guide of the owner's own (XMLTV) may have no lineup to ask for, so channels it does not name are looked up in the
+  // DVR's own list. One that neither names is still shown, by its number: it is mapped and on, so it can be watched.
   async function liveLineup(dvr) {
     const known = lineupCache.get(dvr.key);
     if (known && Date.now() - known.at < LIVE_CACHE_MS) return known.channels;
@@ -628,21 +637,47 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       Promise.all(dvr.lineups.map(lineup => plexApi(`/livetv/epg/channels?${new URLSearchParams({ lineup })}`).catch(() => null))),
       plexApi(`/livetv/dvrs/${dvr.key}`),
     ]);
-    if (epgs.length && epgs.every(epg => !epg)) throw new Error('Plex channel lineup unavailable');
-    const byKey = new Map(epgs.flatMap(epg => epg?.MediaContainer?.Channel || []).map(channel => [channel.key, channel]));
-    const byNumber = new Map();
-    for (const device of full?.MediaContainer?.Dvr?.[0]?.Device || []) {
-      for (const mapping of device.ChannelMapping || []) {
-        const channel = byKey.get(mapping.channelKey);
-        const number = String(mapping.lineupIdentifier || '');
-        if (mapping.enabled !== '1' || !channel || !LIVE_CHANNEL.test(`${dvr.key}-${number}`)) continue;
-        const entry = byNumber.get(number) || { id: `${dvr.key}-${number}`, number, name: String(channel.callSign || channel.title || ''), keys: [] };
-        if (!entry.keys.includes(String(mapping.channelKey))) entry.keys.push(String(mapping.channelKey));
-        byNumber.set(number, entry);
+    const names = new Map(epgs.flatMap(epg => epg?.MediaContainer?.Channel || []).map(channel => [String(channel.key), { name: String(channel.callSign || channel.title || '') }]));
+    const mappings = (full?.MediaContainer?.Dvr?.[0]?.Device || []).flatMap(device => device.ChannelMapping || []);
+    const enabled = mappings.filter(mapping => ['1', 'true'].includes(String(mapping.enabled)) && mapping.channelKey);
+    let complete = epgs.every(Boolean);
+    if (dvr.epg && enabled.some(mapping => !names.has(String(mapping.channelKey)))) {
+      const own = await plexApi(`/${dvr.epg}/lineups/dvr/channels`).catch(() => null);
+      if (own) complete = true;
+      for (const channel of own?.MediaContainer?.Channel || []) {
+        const number = String(channel.vcn || channel.channelVcn || '');
+        let name = String(channel.callSign || channel.title || '');
+        if (number && name.startsWith(`${number} `)) name = name.slice(number.length + 1); // the number is shown beside the name
+        for (const key of [channel.gridKey, channel.id, channel.key]) if (key && !names.has(String(key))) names.set(String(key), { name, number });
       }
     }
-    const channels = [...byNumber.values()].sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
-    if (epgs.every(Boolean)) lineupCache.set(dvr.key, { at: Date.now(), channels });
+    // Nothing could be asked for names: an error to try again, rather than a list of bare numbers.
+    if (enabled.length && !names.size && !complete) throw new Error('Plex channel lineup unavailable');
+    const byNumber = new Map(); // number -> the different channels that have it
+    let unusable = 0, unnamed = 0;
+    for (const mapping of enabled) {
+      const key = String(mapping.channelKey);
+      const number = [mapping.lineupIdentifier, mapping.deviceIdentifier].map(value => String(value ?? '')).find(value => LIVE_CHANNEL.test(`${dvr.key}-${value}_00000000`));
+      if (!number) { unusable += 1; continue; }
+      const channel = names.get(key);
+      if (!channel) unnamed += 1;
+      const name = channel?.name || '', station = STATION_KEY.exec(key)?.[1];
+      const sharing = byNumber.get(number) || [];
+      byNumber.set(number, sharing);
+      let entry = sharing.find(other => other.keys.includes(key) || (station && other.stations.has(station)) || (name && other.name.toLowerCase() === name.toLowerCase()));
+      if (!entry) sharing.push(entry = { number: channel?.number || number, name, keys: [], stations: new Set() });
+      entry.name ||= name;
+      if (station) entry.stations.add(station);
+      if (!entry.keys.includes(key)) entry.keys.push(key);
+    }
+    // Channels that share a number are told apart by their keys, not by the order Plex lists them in, so an id that a page
+    // remembers never comes to mean another station.
+    const channels = [...byNumber].flatMap(([number, sharing]) => sharing.map(({ stations, ...entry }) => ({
+      ...entry, id: `${dvr.key}-${number}${sharing.length > 1 ? `_${createHash('sha256').update([...entry.keys].sort()[0]).digest('hex').slice(0, 8)}` : ''}`,
+    }))).sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+    // Counts only: enough to tell why a list is empty or short, and nothing about whose server it is.
+    if (unusable || unnamed || !channels.length) console.warn(`Plex Live TV: ${channels.length} channels from ${mappings.length} mappings (${mappings.length - enabled.length} off, ${unusable} without a usable number, ${unnamed} without a name)`);
+    if (complete) lineupCache.set(dvr.key, { at: Date.now(), channels });
     return channels;
   }
   // Tunes a channel: the server opens a tuner and answers with the live session, which the transcoder then plays.
@@ -662,7 +697,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
       signal?.throwIfAborted(); // the viewer has left (a tune already asked for is let finish, so its session is known and can be ended)
       if (Date.now() >= until) { reason ||= 'Plex timeout'; break; }
       try {
-        data = await plexApi(`/livetv/dvrs/${dvr.key}/channels/${key}/tune`, { method: 'POST', timeoutMs: Math.max(5000, until - Date.now()), headers: { 'X-Plex-Session-Identifier': sessionIdentifier } });
+        data = await plexApi(`/livetv/dvrs/${dvr.key}/channels/${encodeURIComponent(key)}/tune`, { method: 'POST', timeoutMs: Math.max(5000, until - Date.now()), headers: { 'X-Plex-Session-Identifier': sessionIdentifier } });
       } catch (error) {
         // Busy (409 or 503) or not answering: the tune may still have started on the server, so no other device is asked
         // (that could hold a second tuner). Only a plain refusal, below, tries the channel's other key.
@@ -701,7 +736,7 @@ export function createPlexLibrary({ plexUrl, token, clientId, productName = 'Fre
         // Only what the guide shows is kept: Plex's own answer is many times larger.
         const airings = [];
         for (const item of grid?.MediaContainer?.Metadata || []) {
-          const title = String(item.grandparentTitle ? `${item.grandparentTitle}: ${item.title}` : item.title || '');
+          const title = String(item.grandparentTitle && item.title && item.title !== item.grandparentTitle ? `${item.grandparentTitle}: ${item.title}` : item.title || item.grandparentTitle || '');
           for (const media of item.Media || []) airings.push({ key: media.channelIdentifier, title, description: String(item.summary || ''), beginsAt: media.beginsAt, endsAt: media.endsAt });
         }
         items = { at: Date.now(), airings };
