@@ -246,6 +246,18 @@ export class Player {
     this.setState('paused');
   }
 
+  // Let go of the live stream being played because another is about to replace it. Whatever is still reading it is
+  // retired first: a stream the page ends itself must not be reported as one that failed, or it would be reconnected.
+  stopLive() {
+    if (this.destroyed || !this.isLive) return;
+    ++this.generation;
+    this.wantsPlayback = false;
+    this.audioRing?.setRunning(false);
+    this.clock.stop();
+    this.setState('loading');
+    this.liveAbort?.abort();
+  }
+
   // Reuse an inspected response to avoid opening a second relay stream.
   async loadLiveMpegTs(url, { response: preFetched, abortController } = {}) {
     this.setState('loading');

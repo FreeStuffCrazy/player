@@ -170,6 +170,8 @@ export class StandardPlayer {
     });
     return this.restarting;
   }
+  // Let go of the live stream because another is about to replace it (its reader says nothing once aborted).
+  stopLive() { if (this.isLive) this.liveAbort?.abort(); }
   async loadLiveMpegTs(url, { response, abortController } = {}) {
     this.reset(); this.isLive = true; this.setState('loading');
     if (abortController) { this.liveAbort.abort(); this.liveAbort = abortController; }
